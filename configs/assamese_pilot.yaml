@@ -1,0 +1,51 @@
+project_id: 1
+project_name: "Assamese_CodeMixed_Intent_Pilot"
+client_name: "VoiceAI_Pilot_Client"
+payout_per_task_inr: 4.50
+min_golden_accuracy_pct: 85.0
+
+# Regex patterns scrubbed before annotators ever view raw text
+pii_patterns:
+  - name: "INDIAN_MOBILE"
+    pattern: "(?:\\+91[-\\s]?)?\\b[6-9]\\d{9}\\b"
+    replacement: "[PHONE_REDACTED]"
+  - name: "AADHAAR_12_DIGIT"
+    pattern: "\\b\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}\\b"
+    replacement: "[ID_REDACTED]"
+  - name: "UPI_ID"
+    pattern: "\\b[a-zA-Z0-9._-]+@[a-zA-Z]{3,}\\b"
+    replacement: "[UPI_REDACTED]"
+
+# Pre-labeling rules (swap with Whisper/LLM adapter in Phase 2)
+default_label: "General_Feedback"
+prelabel_rules:
+  Payment_Issue:
+    - "upi"
+    - "payment"
+    - "katise"
+    - "refund"
+    - "টকা"
+  Order_Inquiry:
+    - "order"
+    - "অৰ্ডাৰ"
+    - "delivery"
+    - "পাম"
+    - "কেতিয়া"
+  Complaint:
+    - "kharab"
+    - "broken"
+    - "বেয়া"
+    - "wrong"
+
+# Label Studio XML template (paste into Project Settings > Labeling Interface)
+label_config_xml: |
+  <View>
+    <Header value="Assamese / Code-Mixed Customer Intent"/>
+    <Text name="text" value="$clean_text"/>
+    <Choices name="intent" toName="text" choice="single" showInLine="true">
+      <Choice value="Order_Inquiry"/>
+      <Choice value="Complaint"/>
+      <Choice value="Payment_Issue"/>
+      <Choice value="General_Feedback"/>
+    </Choices>
+  </View>

@@ -1,0 +1,15 @@
+services:
+  label-studio:
+    image: heartexlabs/label-studio:latest
+    container_name: regional-label-studio
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data/ls-data:/label-studio/data
+    environment:
+      - LABEL_STUDIO_HOST=http://localhost:8080
+      - SSRF_PROTECTION_ENABLED=false
+      - WEBHOOK_TIMEOUT=5
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
