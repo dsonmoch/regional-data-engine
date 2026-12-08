@@ -95,17 +95,19 @@ def push_records_to_argilla(
 
 def fetch_submitted_responses(dataset: rg.Dataset) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    query = rg.Query(filter=rg.Filter(("status", "==", "completed")))
-    for record in dataset.records(query=query):
-        responses = record.responses["intent"] if "intent" in record.responses else []
-        if not responses:
-            continue
-        latest_resp = responses[-1]
-        human_label = latest_resp.value
-        if not human_label:
+    for record in dataset.records():
+        intent_responses = [
+            resp
+            for resp in record.responses
+            if getattr(resp, "question_name", None) == "intent" and resp.value
+        ]
+        if not intent_responses:
             continue
 
+        latest_resp = intent_responses[-1]
+        human_label = latest_resp.value
         meta = record.metadata or {}
+
         raw_golden = meta.get("is_golden", False)
         if isinstance(raw_golden, str):
             is_golden = raw_golden.strip().lower() in {"1", "true", "yes"}
@@ -113,7 +115,8 @@ def fetch_submitted_responses(dataset: rg.Dataset) -> list[dict[str, Any]]:
             is_golden = bool(raw_golden)
 
         user_id = str(latest_resp.user_id) if latest_resp.user_id else "user_unknown"
-        task_id = int(meta.get("source_task_id") or 0)
+        raw_task_id = meta.get("source_task_id") or meta.get("task_id") or 0
+        task_id = int(raw_task_id)
         if task_id == 0 and record.id is not None:
             task_id = abs(hash(str(record.id))) % 1_000_000_000
 
@@ -121,7 +124,8 @@ def fetch_submitted_responses(dataset: rg.Dataset) -> list[dict[str, Any]]:
             {
                 "task_id": task_id,
                 "annotator_email": user_id,
-                "clean_text": (record.fields or {}).get("clean_text", ""),
+                "clean_text": (record.fields or {}).get("clean_text")
+                or (record.fields or {}).get("text", ""),
                 "human_label": str(human_label),
                 "is_golden": is_golden,
                 "expected_label": meta.get("expected_label"),
