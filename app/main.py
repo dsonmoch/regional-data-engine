@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 from typing import Any
+import secrets
+import base64
 
 from pathlib import Path
 from fastapi.responses import FileResponse
@@ -29,6 +31,15 @@ import yaml
 
 from app.argilla_bridge import fetch_submitted_responses, get_argilla_client
 from app.repository import AnnotationRepository
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
+from fastapi.responses import FileResponse, HTMLResponse, Response
+
+import argilla as rg
+from app.db import get_conn, init_db
+
+ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
+ADMIN_UI_USER = os.getenv("ADMIN_UI_USER", "admin")
+ADMIN_UI_PASS = os.getenv("ADMIN_UI_PASS", "")
 
 app = FastAPI(title="Regional Data Factory — QA & Payout Engine", version="0.2.0")
 repo = AnnotationRepository(db_path=os.getenv("DB_PATH", "data/operations.db"))
@@ -40,6 +51,12 @@ DEFAULT_PII_PATTERNS: list[dict[str, str]] = [
     {"pattern": r"\b[a-zA-Z0-9.\-_]{2,}@[a-zA-Z0-9]{2,}\b", "replacement": "[UPI_OR_EMAIL]"},
 ]
 
+
+class PayoutSettleRequest(BaseModel):
+    project_id: int
+    argilla_user_id: str = Field(..., min_length=1)
+    payment_ref: str = Field(..., min_length=1)
+    tds_rate_pct: float = Field(default=0.0, ge=0.0, le=100.0)
 
 class ProjectConfig(BaseModel):
     project_id: int
@@ -63,6 +80,39 @@ class AnnotatorCreateRequest(BaseModel):
     full_name: str = Field(..., min_length=1)
     upi_id: str = Field(..., min_length=3)
     active: bool = True
+    nda_signed: bool = False
+    kyc_verified: bool = False
+
+class ProjectCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    client_name: str = Field(..., min_length=1)
+    task_type: str = Field(default="classification", min_length=1)
+    rate_per_task_inr: float = Field(..., gt=0)
+    min_golden_accuracy: float = Field(default=0.85, ge=0.0, le=1.0)
+    overlap_count: int = Field(default=2, ge=1, le=10)
+    labels: list[str] | None = None
+
+
+class WorkspaceCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+
+
+class AssignWorkspaceRequest(BaseModel):
+    username: str = Field(..., min_length=1)
+    workspace_name: str = Field(..., min_length=1)
+
+class AdjudicateTaskRequest(BaseModel):
+    project_id: int
+    task_id: int
+    final_label: str = Field(..., min_length=1)
+
+    @field_validator("final_label")
+    @classmethod
+    def strip_label(cls, v: str) -> str:
+        trimmed = v.strip()
+        if not trimmed:
+            raise ValueError("final_label cannot be empty")
+        return trimmed
 
 
 class PayoutSettleRequest(BaseModel):
@@ -87,17 +137,22 @@ class DeliverableRecord(BaseModel):
 
 
 def verify_admin_key(
-    request: Request,
     x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
-    key: str | None = Query(default=None),
+    authorization: str | None = Header(default=None),
 ) -> None:
-    expected_key = os.getenv("ADMIN_API_KEY", "").strip()
-    if not expected_key:
-        return
-    provided = x_admin_key or key or ""
-    if not hmac.compare_digest(provided, expected_key):
-        raise HTTPException(status_code=401, detail="Invalid or missing admin API key")
-
+    if not ADMIN_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="ADMIN_API_KEY is not configured",
+        )
+    token = x_admin_key
+    if not token and authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    if not token or not hmac.compare_digest(token, ADMIN_API_KEY):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing admin credentials",
+        )
 
 def load_project_config(project_id: int) -> ProjectConfig:
     if not CONFIG_DIR.exists():
@@ -115,6 +170,75 @@ def load_project_config(project_id: int) -> ProjectConfig:
 
     raise HTTPException(status_code=404, detail=f"No YAML config found for project_id={project_id}")
 
+def _ensure_projects_table(conn: Any) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            client_name TEXT NOT NULL,
+            task_type TEXT NOT NULL DEFAULT 'classification',
+            rate_per_task_inr REAL NOT NULL DEFAULT 4.5,
+            min_golden_accuracy REAL NOT NULL DEFAULT 0.85,
+            overlap_count INTEGER NOT NULL DEFAULT 2,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+
+
+@app.get("/projects", dependencies=[Depends(verify_admin_key)])
+def list_projects() -> dict[str, Any]:
+    with get_conn() as conn:
+        _ensure_projects_table(conn)
+        rows = conn.execute(
+            """
+            SELECT id, name, client_name, task_type, rate_per_task_inr,
+                   min_golden_accuracy, overlap_count, created_at
+            FROM projects
+            ORDER BY id DESC
+            """
+        ).fetchall()
+        return {"projects": [dict(r) for r in rows]}
+
+
+@app.post("/projects", dependencies=[Depends(verify_admin_key)])
+def create_project(req: ProjectCreateRequest) -> dict[str, Any]:
+    created_at = datetime.now(timezone.utc).isoformat()
+    with get_conn() as conn:
+        _ensure_projects_table(conn)
+        cur = conn.execute(
+            """
+            INSERT INTO projects (
+                name, client_name, task_type, rate_per_task_inr,
+                min_golden_accuracy, overlap_count, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                req.name.strip(),
+                req.client_name.strip(),
+                req.task_type.strip(),
+                req.rate_per_task_inr,
+                req.min_golden_accuracy,
+                req.overlap_count,
+                created_at,
+            ),
+        )
+        project_id = int(cur.lastrowid)
+
+    repo.log_audit(
+        event_type="project_created",
+        actor="admin",
+        details={"project_id": project_id, "name": req.name.strip()},
+    )
+    return {
+        "status": "created",
+        "project_id": project_id,
+        "name": req.name.strip(),
+        "rate_per_task_inr": req.rate_per_task_inr,
+        "overlap_count": req.overlap_count,
+    }
 
 def _scan_unredacted_pii(text: str, patterns: list[dict[str, str]]) -> list[str]:
     active_patterns = patterns or DEFAULT_PII_PATTERNS
@@ -173,14 +297,172 @@ async def _background_maintenance_loop():
 
 @app.get("/qa/kappa", dependencies=[Depends(verify_admin_key)])
 def get_qa_kappa(project_id: int):
-    resolve_task_consensus(project_id)
+    cfg = load_project_config(project_id)
+    resolve_task_consensus(project_id, rate_inr=cfg.payout_per_task_inr)
     return {"project_id": project_id, **compute_cohens_kappa(project_id)}
 
+@app.get("/qa/adjudication", dependencies=[Depends(verify_admin_key)])
+def get_adjudication_queue(project_id: int) -> dict[str, Any]:
+    load_project_config(project_id)
+    return {
+        "project_id": project_id,
+        "tasks": repo.list_adjudication_tasks(project_id=project_id),
+    }
+
+
+@app.post("/qa/adjudicate", dependencies=[Depends(verify_admin_key)])
+def post_adjudicate_task(req: AdjudicateTaskRequest) -> dict[str, Any]:
+    cfg = load_project_config(req.project_id)
+    if cfg.labels and req.final_label not in cfg.labels:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Label '{req.final_label}' not in allowed project labels",
+        )
+    try:
+        result = repo.adjudicate_task(
+            project_id=req.project_id,
+            task_id=req.task_id,
+            final_label=req.final_label,
+            rate_inr=cfg.payout_per_task_inr,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    repo.log_audit(
+        event_type="task_adjudicated",
+        actor="admin",
+        details={
+            "project_id": req.project_id,
+            "task_id": req.task_id,
+            "final_label": req.final_label,
+        },
+    )
+    return result
+
+@app.get("/projects", dependencies=[Depends(verify_admin_key)])
+def list_projects() -> dict[str, Any]:
+    with get_conn() as conn:
+        _ensure_projects_table(conn)
+        rows = conn.execute(
+            """
+            SELECT id, name, client_name, task_type, rate_per_task_inr,
+                   min_golden_accuracy, overlap_count, created_at
+            FROM projects
+            ORDER BY id DESC
+            """
+        ).fetchall()
+        return {"projects": [dict(r) for r in rows]}
+
+
+@app.post("/projects", dependencies=[Depends(verify_admin_key)])
+def create_project(req: ProjectCreateRequest) -> dict[str, Any]:
+    created_at = datetime.now(timezone.utc).isoformat()
+    with get_conn() as conn:
+        _ensure_projects_table(conn)
+        cur = conn.execute(
+            """
+            INSERT INTO projects (
+                name, client_name, task_type, rate_per_task_inr,
+                min_golden_accuracy, overlap_count, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                req.name.strip(),
+                req.client_name.strip(),
+                req.task_type.strip(),
+                req.rate_per_task_inr,
+                req.min_golden_accuracy,
+                req.overlap_count,
+                created_at,
+            ),
+        )
+        project_id = int(cur.lastrowid)
+
+    repo.log_audit(
+        event_type="project_created",
+        actor="admin",
+        details={"project_id": project_id, "name": req.name.strip()},
+    )
+    return {
+        "status": "created",
+        "project_id": project_id,
+        "name": req.name.strip(),
+        "rate_per_task_inr": req.rate_per_task_inr,
+        "overlap_count": req.overlap_count,
+    }
+
+@app.post("/payouts/settle", dependencies=[Depends(verify_admin_key)])
+def settle_payout(req: PayoutSettleRequest) -> dict[str, Any]:
+    cfg = load_project_config(req.project_id)
+    return repo.settle_payout(
+        project_id=req.project_id,
+        argilla_user_id=req.argilla_user_id,
+        payment_ref=req.payment_ref,
+        tds_rate_pct=req.tds_rate_pct,
+        min_golden_accuracy_pct=cfg.min_golden_accuracy_pct,
+    )
+
+@app.get("/argilla/workspaces", dependencies=[Depends(verify_admin_key)])
+def list_argilla_workspaces() -> dict[str, Any]:
+    client = get_argilla_client()
+    workspaces = [ws.name for ws in client.workspaces]
+    users = [
+        {
+            "id": str(u.id),
+            "username": u.username,
+            "role": str(u.role),
+            "workspaces": [ws.name for ws in (getattr(u, "workspaces", None) or [])],
+        }
+        for u in client.users
+    ]
+    return {"workspaces": workspaces, "users": users}
+
+
+@app.post("/argilla/workspaces", dependencies=[Depends(verify_admin_key)])
+def create_argilla_workspace(req: WorkspaceCreateRequest) -> dict[str, Any]:
+    client = get_argilla_client()
+    ws_name = req.name.strip()
+    existing = next((ws for ws in client.workspaces if ws.name == ws_name), None)
+    if not existing:
+        client.workspaces.add(rg.Workspace(name=ws_name, client=client))
+    repo.log_audit(
+        event_type="argilla_workspace_ensured",
+        actor="admin",
+        details={"workspace": ws_name},
+    )
+    return {"status": "ready", "workspace": ws_name}
+
+
+@app.post("/argilla/users/assign-workspace", dependencies=[Depends(verify_admin_key)])
+def assign_argilla_workspace(req: AssignWorkspaceRequest) -> dict[str, Any]:
+    client = get_argilla_client()
+    user = client.users(username=req.username.strip())
+    if not user:
+        raise HTTPException(status_code=404, detail=f"Argilla user '{req.username}' not found")
+    ws = next((w for w in client.workspaces if w.name == req.workspace_name.strip()), None)
+    if not ws:
+        raise HTTPException(status_code=404, detail=f"Workspace '{req.workspace_name}' not found")
+    user.add_to_workspace(ws)
+    repo.log_audit(
+        event_type="argilla_workspace_assigned",
+        actor="admin",
+        details={"username": req.username.strip(), "workspace": req.workspace_name.strip()},
+    )
+    return {
+        "status": "assigned",
+        "username": req.username.strip(),
+        "workspace": req.workspace_name.strip(),
+    }
 
 @app.post("/ops/backup", dependencies=[Depends(verify_admin_key)])
 def trigger_backup():
     path = backup_sqlite_db()
     return {"status": "ok", "backup_path": path}
+
+@app.get("/ops/audit", dependencies=[Depends(verify_admin_key)])
+def get_audit_logs(limit: int = Query(default=25, ge=1, le=200)) -> dict[str, Any]:
+    return {"audit_logs": repo.list_audit_logs(limit=limit)}
 
 
 @asynccontextmanager
@@ -196,7 +478,30 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 @app.get("/ui")
-def admin_ui():
+def admin_ui(request: Request):
+    if not ADMIN_API_KEY or not ADMIN_UI_PASS:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin UI credentials are not configured",
+        )
+    auth_header = request.headers.get("Authorization", "")
+    authorized = False
+    if auth_header.lower().startswith("basic "):
+        try:
+            decoded = base64.b64decode(auth_header[6:].strip()).decode("utf-8")
+            username, _, password = decoded.partition(":")
+            authorized = hmac.compare_digest(username, ADMIN_UI_USER) and hmac.compare_digest(
+                password, ADMIN_UI_PASS
+            )
+        except Exception:
+            authorized = False
+
+    if not authorized:
+        return Response(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            headers={"WWW-Authenticate": 'Basic realm="Regional Data Engine Admin"'},
+        )
+
     return FileResponse(Path(__file__).resolve().parent / "static" / "admin_ui.html")
 
 @app.post("/sync/argilla", dependencies=[Depends(verify_admin_key)])

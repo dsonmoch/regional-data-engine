@@ -44,6 +44,7 @@ def ensure_intent_dataset(
             rg.TermsMetadataProperty(name="is_golden", title="Is Golden Benchmark"),
             rg.TermsMetadataProperty(name="expected_label", title="Expected Label"),
         ],
+        distribution=rg.TaskDistribution(min_submitted=2),
     )
     dataset = rg.Dataset(name=dataset_name, workspace=ws.name, settings=settings)
     return dataset.create()
@@ -104,31 +105,30 @@ def fetch_submitted_responses(dataset: rg.Dataset) -> list[dict[str, Any]]:
         if not intent_responses:
             continue
 
-        latest_resp = intent_responses[-1]
-        human_label = latest_resp.value
         meta = record.metadata or {}
-
         raw_golden = meta.get("is_golden", False)
         if isinstance(raw_golden, str):
             is_golden = raw_golden.strip().lower() in {"1", "true", "yes"}
         else:
             is_golden = bool(raw_golden)
 
-        user_id = str(latest_resp.user_id) if latest_resp.user_id else "user_unknown"
         raw_task_id = meta.get("source_task_id") or meta.get("task_id") or 0
         task_id = int(raw_task_id)
         if task_id == 0 and record.id is not None:
             task_id = abs(hash(str(record.id))) % 1_000_000_000
 
-        rows.append(
-            {
-                "task_id": task_id,
-                "annotator_email": user_id,
-                "clean_text": (record.fields or {}).get("clean_text")
-                or (record.fields or {}).get("text", ""),
-                "human_label": str(human_label),
-                "is_golden": is_golden,
-                "expected_label": meta.get("expected_label"),
-            }
-        )
+        clean_text = (record.fields or {}).get("clean_text") or (record.fields or {}).get("text", "")
+
+        for resp in intent_responses:
+            user_id = str(resp.user_id) if resp.user_id else "user_unknown"
+            rows.append(
+                {
+                    "task_id": task_id,
+                    "annotator_email": user_id,
+                    "clean_text": clean_text,
+                    "human_label": str(resp.value),
+                    "is_golden": is_golden,
+                    "expected_label": meta.get("expected_label"),
+                }
+            )
     return rows
