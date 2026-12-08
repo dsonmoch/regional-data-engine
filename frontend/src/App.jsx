@@ -1,390 +1,111 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { apiRequest, clearAuthSession, getApiConfig } from './api/client';
-import LoginScreen from './components/LoginScreen';
-import HeaderBar from './components/HeaderBar';
-import HeroMetrics from './components/HeroMetrics';
-import OverviewTab from './components/OverviewTab';
-import ProjectsArgillaTab from './components/ProjectsArgillaTab';
-import AnnotatorsTab from './components/AnnotatorsTab';
-import PayoutsTab from './components/PayoutsTab';
-import OperationsTab from './components/OperationsTab';
+// frontend/src/App.jsx
+import { useCallback, useEffect, useState } from 'react';
+import { apiRequest, clearAuthSession, getApiConfig, setAuthSession } from './api/client';
+import PortalLogin from './components/PortalLogin';
+import AnnotatorStudio from './annotator/AnnotatorStudio';
+import InternalOpsApp from './InternalOpsApp'; // Your dark-theme Owner/Admin console
 
-const NOTIFICATION_TIMEOUT_MS = 5000;
+function getRouteMode() {
+  return window.location.pathname.startsWith('/studio') ? 'studio' : 'ops';
+}
+
+export function navigateToPortal(path) {
+  window.history.pushState({}, '', path);
+  window.dispatchEvent(new PopStateEvent('popstate'));
+}
 
 export default function App() {
+  const [routeMode, setRouteMode] = useState(getRouteMode);
   const [currentUser, setCurrentUser] = useState(() => getApiConfig().user);
-  const [activeTab, setActiveTab] = useState('overview');
-  const [projectId, setProjectId] = useState(3);
-  const [statusBanner, setStatusBanner] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [serverStatus, setServerStatus] = useState(null);
-
-  const [projects, setProjects] = useState([]);
-  const [stats, setStats] = useState([]);
-  const [kappaInfo, setKappaInfo] = useState(null);
-  const [adjudicationTasks, setAdjudicationTasks] = useState([]);
-  const [adjudicateLabels, setAdjudicateLabels] = useState({});
-  const [workspacesData, setWorkspacesData] = useState({ workspaces: [], users: [] });
-  const [annotators, setAnnotators] = useState([]);
-  const [unpaidPayouts, setUnpaidPayouts] = useState([]);
-  const [payoutBatches, setPayoutBatches] = useState([]);
-  const [exportResult, setExportResult] = useState(null);
-  const [backupResult, setBackupResult] = useState(null);
-  const [auditLogs, setAuditLogs] = useState([]);
-  const [panelUsers, setPanelUsers] = useState([]);
-
-  const bannerTimerRef = useRef(null);
-  const isOwner = currentUser?.role === 'owner';
-
-  const clearBannerTimer = useCallback(() => {
-    if (bannerTimerRef.current) {
-      clearTimeout(bannerTimerRef.current);
-      bannerTimerRef.current = null;
-    }
-  }, []);
-
-  const notify = useCallback(
-    (type, message, timeoutMs = NOTIFICATION_TIMEOUT_MS) => {
-      clearBannerTimer();
-      setStatusBanner({ type, message });
-      if (timeoutMs > 0) {
-        bannerTimerRef.current = setTimeout(() => {
-          setStatusBanner(null);
-          bannerTimerRef.current = null;
-        }, timeoutMs);
-      }
-    },
-    [clearBannerTimer]
-  );
-
-  const dismissBanner = useCallback(() => {
-    clearBannerTimer();
-    setStatusBanner(null);
-  }, [clearBannerTimer]);
+  const [roleMismatchMsg, setRoleMismatchMsg] = useState('');
 
   useEffect(() => {
-    return () => {
-      clearBannerTimer();
-    };
-  }, [clearBannerTimer]);
+    const onPop = () => setRouteMode(getRouteMode());
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
 
   const handleLogout = useCallback(() => {
-    clearBannerTimer();
     clearAuthSession();
     setCurrentUser(null);
-    setPanelUsers([]);
-    setExportResult(null);
-    setBackupResult(null);
-    setAdjudicateLabels({});
-    setStatusBanner(null);
-  }, [clearBannerTimer]);
-
-  const loadOverviewAndQa = useCallback(async () => {
-    const [projRes, statsRes, adjRes] = await Promise.all([
-      apiRequest('/projects').catch(() => ({ projects: [] })),
-      apiRequest('/stats', { params: { project_id: projectId } }).catch(() => ({ annotators: [] })),
-      apiRequest('/qa/adjudication', { params: { project_id: projectId } }).catch(() => ({ tasks: [] })),
-    ]);
-    setProjects(projRes.projects || []);
-    setStats(statsRes.annotators || []);
-    setAdjudicationTasks(adjRes.tasks || []);
-    try {
-      const kRes = await apiRequest('/qa/kappa', { params: { project_id: projectId } });
-      setKappaInfo(kRes);
-    } catch {
-      setKappaInfo(null);
-    }
-  }, [projectId]);
-
-  const loadProjectsAndArgilla = useCallback(async () => {
-    const [projRes, wsRes] = await Promise.all([
-      apiRequest('/projects').catch(() => ({ projects: [] })),
-      apiRequest('/argilla/workspaces').catch(() => ({ workspaces: [], users: [] })),
-    ]);
-    setProjects(projRes.projects || []);
-    setWorkspacesData({
-      workspaces: wsRes.workspaces || [],
-      users: wsRes.users || [],
-    });
+    setRoleMismatchMsg('');
   }, []);
 
-  const loadAnnotators = useCallback(async () => {
-    const res = await apiRequest('/annotators');
-    setAnnotators(res.annotators || []);
-  }, []);
+  const handleLoginSuccess = useCallback(
+    (user) => {
+      const isAnnotator = user.role === 'annotator';
+      const isStaff = user.role === 'owner' || user.role === 'admin';
 
-  const loadPayouts = useCallback(async () => {
-    const [unpaidRes, batchRes] = await Promise.all([
-      apiRequest('/payouts/unpaid', { params: { project_id: projectId } }).catch(() => ({
-        unpaid_payouts: [],
-      })),
-      apiRequest('/payouts/batches', { params: { project_id: projectId } }).catch(() => ({
-        batches: [],
-      })),
-    ]);
-    setUnpaidPayouts(unpaidRes.unpaid_payouts || []);
-    setPayoutBatches(batchRes.batches || []);
-  }, [projectId]);
-
-  const loadOps = useCallback(async () => {
-    const res = await apiRequest('/ops/audit', { params: { limit: 35 } });
-    setAuditLogs(res.audit_logs || []);
-  }, []);
-
-  const loadPanelUsers = useCallback(async () => {
-    if (!isOwner) {
-      setPanelUsers([]);
-      return;
-    }
-    const res = await apiRequest('/auth/users').catch(() => ({ users: [] }));
-    setPanelUsers(res.users || []);
-  }, [isOwner]);
-
-  const loadServerStatus = useCallback(async () => {
-    const res = await apiRequest('/ops/status');
-    setServerStatus(res);
-  }, []);
-
-  const currentUsername = currentUser?.username || null;
-
-  const refreshAllData = useCallback(async () => {
-    if (!currentUsername) return;
-    setLoading(true);
-    try {
-      try {
-        const meRes = await apiRequest('/auth/me');
-        if (meRes?.user) {
-          setCurrentUser((prev) =>
-            JSON.stringify(prev) === JSON.stringify(meRes.user) ? prev : meRes.user
-          );
-          sessionStorage.setItem('indicops_user', JSON.stringify(meRes.user));
-        }
-      } catch (meErr) {
-        const meMsg = String(meErr.message || '');
-        if (meMsg.includes('401') || meMsg.toLowerCase().includes('expired')) {
-          handleLogout();
-          notify('error', 'Session expired. Please sign in again.');
-          return;
-        }
+      if (routeMode === 'studio' && !isAnnotator) {
+        clearAuthSession();
+        setCurrentUser(null);
+        setRoleMismatchMsg('This account is an internal staff role. Switch to the Internal Ops Console.');
+        return;
       }
 
-      await Promise.all([
-        loadOverviewAndQa(),
-        loadProjectsAndArgilla(),
-        loadAnnotators(),
-        loadPayouts(),
-        loadOps(),
-        loadPanelUsers(),
-        loadServerStatus(),
-      ]);
-    } catch (err) {
-      notify('error', String(err.message || 'Failed to load dashboard data'));
-    } finally {
-      setLoading(false);
-    }
-  }, [
-    currentUsername,
-    loadOverviewAndQa,
-    loadProjectsAndArgilla,
-    loadAnnotators,
-    loadPayouts,
-    loadOps,
-    loadPanelUsers,
-    loadServerStatus,
-    handleLogout,
-    notify,
-  ]);
+      if (routeMode === 'ops' && !isStaff) {
+        clearAuthSession();
+        setCurrentUser(null);
+        setRoleMismatchMsg('Annotator accounts use Annotator Studio (/studio). Click below to open it.');
+        return;
+      }
 
+      setRoleMismatchMsg('');
+      setCurrentUser(user);
+    },
+    [routeMode]
+  );
+
+  // Sync fresh user profile/role from /auth/me once per username
   useEffect(() => {
-    if (currentUsername) {
-      refreshAllData();
-    }
-  }, [currentUsername, refreshAllData]);
-
-  useEffect(() => {
-    if (currentUser) {
-      refreshAllData();
-    }
-  }, [currentUser, refreshAllData]);
-
-  const handleAdjudicate = async (taskId) => {
-    const finalLabel = (adjudicateLabels[taskId] || '').trim();
-    if (!finalLabel) {
-      notify('error', 'Enter a final label before resolving.');
-      return;
-    }
-    try {
-      await apiRequest('/qa/adjudicate', {
-        method: 'POST',
-        body: {
-          project_id: Number(projectId),
-          task_id: taskId,
-          final_label: finalLabel,
-        },
+    if (!currentUser?.username) return;
+    let cancelled = false;
+    apiRequest('/auth/me')
+      .then((res) => {
+        if (cancelled || !res?.user) return;
+        setCurrentUser((prev) =>
+          JSON.stringify(prev) === JSON.stringify(res.user) ? prev : res.user
+        );
+        setAuthSession({ user: res.user });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const msg = String(err.message || '');
+        if (msg.includes('401') || msg.toLowerCase().includes('expired')) {
+          handleLogout();
+        }
       });
-      notify('success', `Task #${taskId} resolved as '${finalLabel}'.`);
-      await loadOverviewAndQa();
-    } catch (err) {
-      notify('error', err.message);
-    }
-  };
-
-  const handleExport = async () => {
-    try {
-      const res = await apiRequest(`/export/${Number(projectId)}`, { method: 'POST' });
-      setExportResult(res);
-      notify('success', `Exported ${res.exported_count} verified rows.`);
-    } catch (err) {
-      notify('error', err.message);
-    }
-  };
-
-  const handleBackup = async () => {
-    try {
-      const res = await apiRequest('/ops/backup', { method: 'POST' });
-      setBackupResult(res);
-      notify('success', `Snapshot created at ${res.backup_path}.`);
-      await loadOps();
-    } catch (err) {
-      notify('error', err.message);
-    }
-  };
-
-  const totalSubmitted = useMemo(
-    () => stats.reduce((sum, r) => sum + Number(r.total_submitted || 0), 0),
-    [stats]
-  );
-  const totalUnpaid = useMemo(
-    () => stats.reduce((sum, r) => sum + Number(r.unpaid_payout_inr || 0), 0),
-    [stats]
-  );
-  const totalPaid = useMemo(
-    () => stats.reduce((sum, r) => sum + Number(r.paid_payout_inr || 0), 0),
-    [stats]
-  );
-  const compliantAnnotatorsCount = useMemo(
-    () => annotators.filter((a) => a.active && a.nda_signed && a.kyc_verified).length,
-    [annotators]
-  );
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.username, handleLogout]);
 
   if (!currentUser) {
     return (
-      <LoginScreen
-        onLoginSuccess={(user) => {
-          setCurrentUser(user);
-          setActiveTab('overview');
-          notify('success', `Signed in as ${user.full_name} (${user.role}).`);
+      <PortalLogin
+        mode={routeMode}
+        mismatchMessage={roleMismatchMsg}
+        onSwitchPortal={() => {
+          setRoleMismatchMsg('');
+          navigateToPortal(routeMode === 'studio' ? '/' : '/studio');
         }}
+        onLoginSuccess={handleLoginSuccess}
       />
     );
   }
 
-  const perms = currentUser.permissions || {};
-  const canSettlePayouts = isOwner || Boolean(perms.settle_payouts);
-  const canManageProjects = isOwner || Boolean(perms.manage_projects);
-  const canManageAnnotators = isOwner || Boolean(perms.manage_annotators);
-  const canAdjudicateQa = isOwner || Boolean(perms.adjudicate_qa);
-
-  return (
-    <div className="min-h-screen bg-[#0c0d12] text-[#f4f5f7] pb-12 overflow-x-hidden">
-      <HeaderBar
+  if (routeMode === 'studio') {
+    return (
+      <AnnotatorStudio
         currentUser={currentUser}
+        onUserUpdated={(updated) => {
+          setCurrentUser(updated);
+          setAuthSession({ user: updated });
+        }}
         onLogout={handleLogout}
-        activeTab={activeTab}
-        setActiveTab={setActiveTab}
-        projectId={projectId}
-        setProjectId={setProjectId}
-        serverStatus={serverStatus}
-        onRefresh={refreshAllData}
-        loading={loading}
-        statusBanner={statusBanner}
-        onDismissBanner={dismissBanner}
       />
+    );
+  }
 
-      <main className="w-full max-w-[1380px] mx-auto px-4 sm:px-6 mt-5 sm:mt-6 space-y-5 sm:space-y-6">
-        <HeroMetrics
-          currentUser={currentUser}
-          annotatorsCount={annotators.length}
-          compliantCount={compliantAnnotatorsCount}
-          kappaInfo={kappaInfo}
-          totalPaid={totalPaid}
-          totalUnpaid={totalUnpaid}
-          totalSubmitted={totalSubmitted}
-          projectsCount={projects.length}
-          disputesCount={adjudicationTasks.length}
-        />
-
-        {activeTab === 'overview' && (
-          <OverviewTab
-            currentUser={currentUser}
-            canAdjudicateQa={canAdjudicateQa}
-            projectId={projectId}
-            serverStatus={serverStatus}
-            stats={stats}
-            adjudicationTasks={adjudicationTasks}
-            adjudicateLabels={adjudicateLabels}
-            setAdjudicateLabels={setAdjudicateLabels}
-            onAdjudicate={handleAdjudicate}
-            totalSubmitted={totalSubmitted}
-            totalPaid={totalPaid}
-            totalUnpaid={totalUnpaid}
-            compliantAnnotatorsCount={compliantAnnotatorsCount}
-            unpaidPayoutsCount={unpaidPayouts.length}
-            annotatorsCount={annotators.length}
-            setActiveTab={setActiveTab}
-            onExport={handleExport}
-            onBackup={handleBackup}
-          />
-        )}
-
-        {activeTab === 'projects' && (
-          <ProjectsArgillaTab
-            canManageProjects={canManageProjects}
-            projectId={projectId}
-            setProjectId={setProjectId}
-            projects={projects}
-            workspacesData={workspacesData}
-            onRefreshProjects={loadProjectsAndArgilla}
-            onRefreshOverview={loadOverviewAndQa}
-            notify={notify}
-          />
-        )}
-
-        {activeTab === 'annotators' && (
-          <AnnotatorsTab
-            canManageAnnotators={canManageAnnotators}
-            annotators={annotators}
-            onRefreshAnnotators={loadAnnotators}
-            notify={notify}
-          />
-        )}
-
-        {activeTab === 'payouts' && (
-          <PayoutsTab
-            canSettle={canSettlePayouts}
-            projectId={projectId}
-            unpaidPayouts={unpaidPayouts}
-            payoutBatches={payoutBatches}
-            onRefreshPayouts={loadPayouts}
-            notify={notify}
-          />
-        )}
-
-        {activeTab === 'ops' && (
-          <OperationsTab
-            currentUser={currentUser}
-            projectId={projectId}
-            panelUsers={panelUsers}
-            onRefreshPanelUsers={loadPanelUsers}
-            exportResult={exportResult}
-            backupResult={backupResult}
-            auditLogs={auditLogs}
-            onExport={handleExport}
-            onBackup={handleBackup}
-            notify={notify}
-          />
-        )}
-      </main>
-    </div>
-  );
+  return <InternalOpsApp currentUser={currentUser} onLogout={handleLogout} />;
 }

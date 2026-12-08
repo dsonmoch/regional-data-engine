@@ -1,35 +1,52 @@
-const DEFAULT_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000';
+// frontend/src/api/client.js
+const STORAGE_KEYS = {
+  baseUrl: 'indicops_api_url',
+  token: 'indicops_token',
+  user: 'indicops_user',
+};
+
+const DEFAULT_API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
 
 export function getApiConfig() {
-  return {
-    baseUrl: sessionStorage.getItem('indicops_base_url') || DEFAULT_BASE_URL,
-    token: sessionStorage.getItem('indicops_token') || '',
-    user: JSON.parse(sessionStorage.getItem('indicops_user') || 'null'),
-  };
+  const baseUrl = sessionStorage.getItem(STORAGE_KEYS.baseUrl) || DEFAULT_API_URL;
+  const token = sessionStorage.getItem(STORAGE_KEYS.token) || '';
+  let user = null;
+  try {
+    const rawUser = sessionStorage.getItem(STORAGE_KEYS.user);
+    user = rawUser ? JSON.parse(rawUser) : null;
+  } catch {
+    user = null;
+  }
+  return { baseUrl, token, user };
 }
 
 export function setAuthSession({ baseUrl, token, user }) {
-  sessionStorage.removeItem('indicops_admin_key');
-  if (baseUrl !== undefined) sessionStorage.setItem('indicops_base_url', baseUrl);
-  if (token) sessionStorage.setItem('indicops_token', token);
-  else sessionStorage.removeItem('indicops_token');
-
-  if (user) sessionStorage.setItem('indicops_user', JSON.stringify(user));
-  else sessionStorage.removeItem('indicops_user');
+  if (baseUrl !== undefined) {
+    sessionStorage.setItem(STORAGE_KEYS.baseUrl, baseUrl.trim().replace(/\/+$/, ''));
+  }
+  if (token !== undefined) {
+    if (token) sessionStorage.setItem(STORAGE_KEYS.token, token);
+    else sessionStorage.removeItem(STORAGE_KEYS.token);
+  }
+  if (user !== undefined) {
+    if (user) sessionStorage.setItem(STORAGE_KEYS.user, JSON.stringify(user));
+    else sessionStorage.removeItem(STORAGE_KEYS.user);
+  }
 }
 
 export function clearAuthSession() {
-  sessionStorage.removeItem('indicops_token');
-  sessionStorage.removeItem('indicops_user');
-  sessionStorage.removeItem('indicops_admin_key');
+  sessionStorage.removeItem(STORAGE_KEYS.token);
+  sessionStorage.removeItem(STORAGE_KEYS.user);
 }
 
-export async function apiRequest(path, { method = 'GET', params, body } = {}) {
+export async function apiRequest(path, { method = 'GET', body, params } = {}) {
   const { baseUrl, token } = getApiConfig();
-  const url = new URL(`${baseUrl.replace(/\/$/, '')}${path}`);
+  const url = new URL(`${baseUrl}${path}`);
   if (params) {
     Object.entries(params).forEach(([k, v]) => {
-      if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
+      if (v !== undefined && v !== null && v !== '') {
+        url.searchParams.set(k, String(v));
+      }
     });
   }
 
@@ -41,12 +58,16 @@ export async function apiRequest(path, { method = 'GET', params, body } = {}) {
   const res = await fetch(url.toString(), {
     method,
     headers,
-    body: body ? JSON.stringify(body) : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
   });
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.detail || `HTTP ${res.status}`);
+    const detail =
+      typeof data?.detail === 'string'
+        ? data.detail
+        : data?.detail?.message || `Request failed (${res.status})`;
+    throw new Error(detail);
   }
   return data;
 }
