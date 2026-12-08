@@ -1,15 +1,41 @@
 services:
-  label-studio:
-    image: heartexlabs/label-studio:latest
-    container_name: regional-label-studio
+  argilla:
+    image: argilla/argilla-quickstart:latest
+    container_name: regional_data_argilla
     ports:
-      - "8080:8080"
-    volumes:
-      - ./data/ls-data:/label-studio/data
+      - "6900:6900"
     environment:
-      - LABEL_STUDIO_HOST=http://localhost:8080
-      - SSRF_PROTECTION_ENABLED=false
-      - WEBHOOK_TIMEOUT=5
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - ARGILLA_USERNAME=admin
+      - ARGILLA_PASSWORD=change-me-admin-pass
+      - ARGILLA_API_KEY=change-me-api-key
+    volumes:
+      - argilla_data:/argilla
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:6900/api/v1/meta"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
+
+  api:
+    build: .
+    container_name: regional_data_api
+    depends_on:
+      argilla:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      - ARGILLA_API_URL=http://argilla:6900
+      - ARGILLA_API_KEY=${ARGILLA_API_KEY:-change-me-api-key}
+      - ADMIN_API_KEY=${ADMIN_API_KEY:-}
+      - DB_PATH=/app/data/operations.db
+      - CONFIG_DIR=/app/configs
+    volumes:
+      - ./data:/app/data
+      - ./exports:/app/exports
+      - ./configs:/app/configs:ro
+    restart: unless-stopped
+
+volumes:
+  argilla_data:
