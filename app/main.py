@@ -8,6 +8,20 @@ from pathlib import Path
 import re
 from typing import Any
 
+from pathlib import Path
+from fastapi.responses import FileResponse
+
+import asyncio
+from contextlib import asynccontextmanager
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from app.db import init_db
+from app.exporter import export_project_deliverable
+from app.ops import backup_sqlite_db
+from app.qa import compute_cohens_kappa, resolve_task_consensus
+
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, field_validator
@@ -143,11 +157,47 @@ def _validate_and_prepare_export(
 
     return validated_rows, dict(label_counts)
 
+async def _background_maintenance_loop():
+    tick = 0
+    while True:
+        await asyncio.sleep(300)  # every 5 minutes
+        tick += 1
+        try:
+            # Resolve consensus across active projects
+            resolve_task_consensus(project_id=3)
+            # Every 24 hours (288 * 5 min), take an online SQLite snapshot
+            if tick % 288 == 0:
+                backup_sqlite_db()
+        except Exception as exc:
+            print(f"[maintenance-loop] warning: {exc}")
+
+@app.get("/qa/kappa", dependencies=[Depends(verify_admin_key)])
+def get_qa_kappa(project_id: int):
+    resolve_task_consensus(project_id)
+    return {"project_id": project_id, **compute_cohens_kappa(project_id)}
+
+
+@app.post("/ops/backup", dependencies=[Depends(verify_admin_key)])
+def trigger_backup():
+    path = backup_sqlite_db()
+    return {"status": "ok", "backup_path": path}
+
+
+@asynccontextmanager
+async def lifespan(app):
+    init_db()
+    task = asyncio.create_task(_background_maintenance_loop())
+    yield
+    task.cancel()
+
 
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
 
+@app.get("/ui")
+def admin_ui():
+    return FileResponse(Path(__file__).resolve().parent / "static" / "admin_ui.html")
 
 @app.post("/sync/argilla", dependencies=[Depends(verify_admin_key)])
 def sync_argilla(req: ArgillaSyncRequest) -> dict[str, Any]:

@@ -1,13 +1,30 @@
 services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: regional_data_caddy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - DOMAIN=${DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+      - argilla
+    restart: unless-stopped
+
   argilla:
     image: argilla/argilla-quickstart:latest
     container_name: regional_data_argilla
-    ports:
-      - "6900:6900"
+    expose:
+      - "6900"
     environment:
-      - ARGILLA_USERNAME=admin
-      - ARGILLA_PASSWORD=change-me-admin-pass
-      - ARGILLA_API_KEY=change-me-api-key
+      - ARGILLA_USERNAME=${ARGILLA_USERNAME:-admin}
+      - ARGILLA_PASSWORD=${ARGILLA_PASSWORD}
+      - ARGILLA_API_KEY=${ARGILLA_API_KEY}
     volumes:
       - argilla_data:/argilla
     healthcheck:
@@ -23,14 +40,17 @@ services:
     depends_on:
       argilla:
         condition: service_healthy
-    ports:
-      - "8000:8000"
+    expose:
+      - "8000"
     environment:
       - ARGILLA_API_URL=http://argilla:6900
-      - ARGILLA_API_KEY=${ARGILLA_API_KEY:-change-me-api-key}
-      - ADMIN_API_KEY=${ADMIN_API_KEY:-}
+      - ARGILLA_API_KEY=${ARGILLA_API_KEY}
+      - ADMIN_API_KEY=${ADMIN_API_KEY}
       - DB_PATH=/app/data/operations.db
       - CONFIG_DIR=/app/configs
+      - RAZORPAYX_KEY_ID=${RAZORPAYX_KEY_ID:-}
+      - RAZORPAYX_KEY_SECRET=${RAZORPAYX_KEY_SECRET:-}
+      - RAZORPAYX_ACCOUNT_NUMBER=${RAZORPAYX_ACCOUNT_NUMBER:-}
     volumes:
       - ./data:/app/data
       - ./exports:/app/exports
@@ -39,3 +59,5 @@ services:
 
 volumes:
   argilla_data:
+  caddy_data:
+  caddy_config:
