@@ -1,2 +1,4 @@
 {"task_id": 1, "text": "Mor order tu ketia ahibo?", "label": "Order_Inquiry", "submitted_at": "2026-12-08T07:59:33.036219+00:00"}
 {"task_id": 2, "text": "Product tu ekdom kharab ahise.", "label": "Order_Inquiry", "submitted_at": "2026-12-08T07:59:33.049935+00:00"}
+{"task_id": 101, "text": "Mor parcel tu ketia delivery hobo?", "label": "Order_Inquiry", "submitted_at": "2026-12-08T09:45:05.047578+00:00"}
+{"task_id": 102, "text": "Taka katise kintu order confirm hua nai.", "label": "Order_Inquiry", "submitted_at": "2026-12-08T09:45:05.062640+00:00"}

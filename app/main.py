@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import os
+import time
 from pathlib import Path
 import re
 from typing import Any
@@ -36,6 +37,7 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 
 import argilla as rg
 from app.db import get_conn, init_db
+from fastapi.middleware.cors import CORSMiddleware
 
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
 ADMIN_UI_USER = os.getenv("ADMIN_UI_USER", "admin")
@@ -44,6 +46,13 @@ ADMIN_UI_PASS = os.getenv("ADMIN_UI_PASS", "")
 app = FastAPI(title="Regional Data Factory — QA & Payout Engine", version="0.2.0")
 repo = AnnotationRepository(db_path=os.getenv("DB_PATH", "data/operations.db"))
 CONFIG_DIR = Path(os.getenv("CONFIG_DIR", "configs"))
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 DEFAULT_PII_PATTERNS: list[dict[str, str]] = [
     {"pattern": r"(?:\+91[\-\s]?|0)?[6-9]\d{9}\b", "replacement": "[PHONE]"},
@@ -201,6 +210,85 @@ def list_projects() -> dict[str, Any]:
         ).fetchall()
         return {"projects": [dict(r) for r in rows]}
 
+
+@app.get("/ops/status")
+def get_servers_status() -> dict[str, Any]:
+    checked_at = datetime.now(timezone.utc).isoformat()
+    services: list[dict[str, Any]] = []
+
+    # 1. FastAPI Engine
+    services.append(
+        {
+            "id": "fastapi",
+            "name": "FastAPI Engine",
+            "status": "online",
+            "latency_ms": 1,
+            "detail": "v0.2.0 operational",
+        }
+    )
+
+    # 2. SQLite Operations DB
+    t0 = time.perf_counter()
+    try:
+        with get_conn() as conn:
+            conn.execute("SELECT 1").fetchone()
+        db_ms = round((time.perf_counter() - t0) * 1000, 1)
+        services.append(
+            {
+                "id": "sqlite",
+                "name": "SQLite Store",
+                "status": "online",
+                "latency_ms": db_ms,
+                "detail": os.getenv("DB_PATH", "data/operations.db"),
+            }
+        )
+    except Exception as exc:
+        services.append(
+            {
+                "id": "sqlite",
+                "name": "SQLite Store",
+                "status": "offline",
+                "latency_ms": None,
+                "detail": str(exc),
+            }
+        )
+
+    # 3. Argilla Annotation Server
+    t1 = time.perf_counter()
+    try:
+        client = get_argilla_client()
+        ws_count = len(list(client.workspaces))
+        arg_ms = round((time.perf_counter() - t1) * 1000, 1)
+        services.append(
+            {
+                "id": "argilla",
+                "name": "Argilla Server",
+                "status": "online",
+                "latency_ms": arg_ms,
+                "detail": f"{ws_count} workspaces reachable",
+            }
+        )
+    except Exception as exc:
+        services.append(
+            {
+                "id": "argilla",
+                "name": "Argilla Server",
+                "status": "degraded",
+                "latency_ms": None,
+                "detail": str(exc),
+            }
+        )
+
+    overall = (
+        "online"
+        if all(s["status"] == "online" for s in services)
+        else ("offline" if services[1]["status"] == "offline" else "degraded")
+    )
+    return {
+        "overall": overall,
+        "checked_at": checked_at,
+        "services": services,
+    }
 
 @app.post("/projects", dependencies=[Depends(verify_admin_key)])
 def create_project(req: ProjectCreateRequest) -> dict[str, Any]:

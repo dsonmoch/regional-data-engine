@@ -2,11 +2,11 @@
   "project_id": 3,
   "project_name": "Assamese_CodeMixed_Intent_Pilot",
   "client_name": "VoiceAI_Pilot_Client",
-  "exported_at": "2026-12-08T08:04:13.510129+00:00",
+  "exported_at": "2026-12-08T11:00:45.528756+00:00",
   "deliverable_file": "assamese_codemixed_intent_pilot_deliverable.jsonl",
-  "exported_count": 2,
+  "exported_count": 4,
   "label_distribution": {
-    "Order_Inquiry": 2
+    "Order_Inquiry": 4
   },
-  "sha256": "42cc522fb42b2aafda4b834302b0c18b1ad7f71bbd9150a863fc48f17c65725e"
+  "sha256": "b257432ad03a5596fcb777ff12a091184c5a0afa9735a6ba36c3fbf931c01312"
 }
