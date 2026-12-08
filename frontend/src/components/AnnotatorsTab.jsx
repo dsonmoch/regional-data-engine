@@ -1,30 +1,37 @@
 import { useMemo, useState } from 'react';
-import { Search } from 'lucide-react';
+import { KeyRound, Search } from 'lucide-react';
 import { apiRequest } from '../api/client';
 
-export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify }) {
+export default function AnnotatorsTab({
+    canManageAnnotators = true,
+    annotators,
+    onRefreshAnnotators,
+    notify,
+}) {
     const [searchQuery, setSearchQuery] = useState('');
-    const [provisionInArgilla, setProvisionInArgilla] = useState(true);
     const [annForm, setAnnForm] = useState({
-        argilla_user_id: '',
         username: '',
         password: '',
         full_name: '',
+        phone: '',
         upi_id: '',
-        workspace_name: 'assam_intent_p3',
         active: true,
         nda_signed: true,
         kyc_verified: true,
     });
 
-    const [editingUserId, setEditingUserId] = useState(null);
+    const [editingUsername, setEditingUsername] = useState(null);
     const [editDraft, setEditDraft] = useState({
         full_name: '',
+        phone: '',
         upi_id: '',
         active: true,
         nda_signed: false,
         kyc_verified: false,
     });
+
+    const [resettingUser, setResettingUser] = useState(null);
+    const [tempResetPassword, setTempResetPassword] = useState('');
 
     const filteredAnnotators = useMemo(() => {
         const q = searchQuery.trim().toLowerCase();
@@ -34,54 +41,46 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
                 (a.full_name || '').toLowerCase().includes(q) ||
                 (a.username || '').toLowerCase().includes(q) ||
                 (a.upi_id || '').toLowerCase().includes(q) ||
-                (a.argilla_user_id || '').toLowerCase().includes(q)
+                (a.phone || '').toLowerCase().includes(q) ||
+                String(a.id || '').includes(q)
         );
     }, [annotators, searchQuery]);
 
-    const handleSaveNewAnnotator = async (e) => {
+    const handleCreateAnnotator = async (e) => {
         e.preventDefault();
         try {
-            if (provisionInArgilla) {
-                const res = await apiRequest('/argilla/users', {
-                    method: 'POST',
-                    body: {
-                        username: annForm.username.trim(),
-                        password: annForm.password,
-                        full_name: annForm.full_name.trim(),
-                        upi_id: annForm.upi_id.trim(),
-                        workspace_name: annForm.workspace_name.trim() || null,
-                        active: annForm.active,
-                        nda_signed: annForm.nda_signed,
-                        kyc_verified: annForm.kyc_verified,
-                    },
+            const res = await apiRequest('/auth/users', {
+                method: 'POST',
+                body: {
+                    username: annForm.username.trim().toLowerCase(),
+                    password: annForm.password,
+                    full_name: annForm.full_name.trim(),
+                    phone: annForm.phone.trim(),
+                    upi_id: annForm.upi_id.trim(),
+                    role: 'annotator',
+                    nda_signed: annForm.nda_signed,
+                    kyc_verified: annForm.kyc_verified,
+                },
+            });
+
+            if (!annForm.active) {
+                await apiRequest(`/annotators/${encodeURIComponent(res.user.username)}`, {
+                    method: 'PATCH',
+                    body: { active: false },
                 });
-                notify(
-                    'success',
-                    `${res.created_in_argilla ? 'Created in Argilla & registered' : 'Linked existing Argilla user'} @${annForm.username} (UUID: ${res.argilla_user_id.slice(0, 8)}…).`
-                );
-            } else {
-                const res = await apiRequest('/annotators', {
-                    method: 'POST',
-                    body: {
-                        argilla_user_id: annForm.argilla_user_id.trim(),
-                        username: annForm.username.trim(),
-                        full_name: annForm.full_name.trim(),
-                        upi_id: annForm.upi_id.trim(),
-                        active: annForm.active,
-                        nda_signed: annForm.nda_signed,
-                        kyc_verified: annForm.kyc_verified,
-                    },
-                });
-                notify('success', `Saved annotator ${res.annotator?.username || annForm.username}.`);
             }
 
+            notify(
+                'success',
+                `Issued Studio account @${res.user.username} (#${res.user.id}) with mandatory first-login password reset.`
+            );
+
             setAnnForm({
-                argilla_user_id: '',
                 username: '',
                 password: '',
                 full_name: '',
+                phone: '',
                 upi_id: '',
-                workspace_name: 'assam_intent_p3',
                 active: true,
                 nda_signed: true,
                 kyc_verified: true,
@@ -93,21 +92,16 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
     };
 
     const handleQuickComplianceToggle = async (row, field) => {
+        if (!canManageAnnotators) {
+            notify('error', 'Manage Annotators permission is required.');
+            return;
+        }
         try {
-            await apiRequest('/annotators', {
-                method: 'POST',
-                body: {
-                    argilla_user_id: row.argilla_user_id,
-                    username: row.username,
-                    full_name: row.full_name,
-                    upi_id: row.upi_id,
-                    active: field === 'active' ? !row.active : Boolean(row.active),
-                    nda_signed: field === 'nda_signed' ? !row.nda_signed : Boolean(row.nda_signed),
-                    kyc_verified:
-                        field === 'kyc_verified' ? !row.kyc_verified : Boolean(row.kyc_verified),
-                },
+            await apiRequest(`/annotators/${encodeURIComponent(row.username)}`, {
+                method: 'PATCH',
+                body: { [field]: !row[field] },
             });
-            notify('success', `Updated ${field} for ${row.username}.`);
+            notify('success', `Updated ${field} for @${row.username}.`);
             await onRefreshAnnotators();
         } catch (err) {
             notify('error', err.message);
@@ -115,9 +109,10 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
     };
 
     const startEditingAnnotator = (row) => {
-        setEditingUserId(row.argilla_user_id);
+        setEditingUsername(row.username);
         setEditDraft({
             full_name: row.full_name || '',
+            phone: row.phone || '',
             upi_id: row.upi_id || '',
             active: Boolean(row.active),
             nda_signed: Boolean(row.nda_signed),
@@ -128,20 +123,39 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
     const handleSaveListEdit = async (e, row) => {
         e.preventDefault();
         try {
-            await apiRequest('/annotators', {
-                method: 'POST',
+            await apiRequest(`/annotators/${encodeURIComponent(row.username)}`, {
+                method: 'PATCH',
                 body: {
-                    argilla_user_id: row.argilla_user_id,
-                    username: row.username,
                     full_name: editDraft.full_name.trim(),
+                    phone: editDraft.phone.trim(),
                     upi_id: editDraft.upi_id.trim(),
                     active: editDraft.active,
                     nda_signed: editDraft.nda_signed,
                     kyc_verified: editDraft.kyc_verified,
                 },
             });
-            notify('success', `Updated ${row.username} (${row.argilla_user_id.slice(0, 8)}…).`);
-            setEditingUserId(null);
+            notify('success', `Updated @${row.username} (#${row.id}).`);
+            setEditingUsername(null);
+            await onRefreshAnnotators();
+        } catch (err) {
+            notify('error', err.message);
+        }
+    };
+
+    const handleResetPassword = async (e, username) => {
+        e.preventDefault();
+        if (!tempResetPassword.trim()) return;
+        try {
+            await apiRequest(`/auth/users/${encodeURIComponent(username)}/reset-password`, {
+                method: 'POST',
+                body: {
+                    new_password: tempResetPassword,
+                    require_change: true,
+                },
+            });
+            notify('success', `Reset temporary password for @${username}.`);
+            setResettingUser(null);
+            setTempResetPassword('');
             await onRefreshAnnotators();
         } catch (err) {
             notify('error', err.message);
@@ -151,61 +165,32 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
     return (
         <div className="space-y-5">
             <form
-                onSubmit={handleSaveNewAnnotator}
+                onSubmit={handleCreateAnnotator}
                 className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-4"
             >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h2 className="text-base font-medium text-white">Onboard Annotator</h2>
-                    <div className="flex items-center gap-1 bg-[#0e1016] border border-white/[0.06] rounded-full p-1 text-xs">
-                        <button
-                            type="button"
-                            onClick={() => setProvisionInArgilla(true)}
-                            className={`px-3 py-1 rounded-full cursor-pointer transition ${provisionInArgilla ? 'bg-[#2563eb] text-white font-medium' : 'text-[#8e92a4]'
-                                }`}
-                        >
-                            Create in Argilla + Ops
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setProvisionInArgilla(false)}
-                            className={`px-3 py-1 rounded-full cursor-pointer transition ${!provisionInArgilla ? 'bg-[#2563eb] text-white font-medium' : 'text-[#8e92a4]'
-                                }`}
-                        >
-                            Existing UUID Only
-                        </button>
-                    </div>
+                    <h2 className="text-base font-medium text-white">Issue Annotator Studio Account</h2>
+                    <span className="text-[11px] text-[#8e92a4]">
+                        Annotators sign in at <span className="font-mono text-emerald-400">/studio</span> and set a permanent password on first login
+                    </span>
                 </div>
 
-                <div
-                    className={`grid grid-cols-1 sm:grid-cols-2 ${provisionInArgilla ? 'lg:grid-cols-5' : 'lg:grid-cols-4'
-                        } gap-2.5`}
-                >
-                    {provisionInArgilla ? (
-                        <input
-                            required
-                            type="password"
-                            minLength={8}
-                            placeholder="Argilla Password (min 8 chars)"
-                            value={annForm.password}
-                            onChange={(e) => setAnnForm({ ...annForm, password: e.target.value })}
-                            className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
-                        />
-                    ) : (
-                        <input
-                            required
-                            placeholder="Argilla User UUID"
-                            value={annForm.argilla_user_id}
-                            onChange={(e) => setAnnForm({ ...annForm, argilla_user_id: e.target.value })}
-                            className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs font-mono text-white"
-                        />
-                    )}
-
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
                     <input
                         required
-                        placeholder="Username (e.g. annotator_3)"
+                        placeholder="Username (e.g. ann_ritu)"
                         value={annForm.username}
                         onChange={(e) => setAnnForm({ ...annForm, username: e.target.value })}
-                        className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
+                        className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs font-mono text-white"
+                    />
+                    <input
+                        required
+                        type="password"
+                        minLength={6}
+                        placeholder="Temp Password (min 6 chars)"
+                        value={annForm.password}
+                        onChange={(e) => setAnnForm({ ...annForm, password: e.target.value })}
+                        className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs font-mono text-white"
                     />
                     <input
                         required
@@ -215,20 +200,17 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
                         className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
                     />
                     <input
-                        required
+                        placeholder="Phone (optional)"
+                        value={annForm.phone}
+                        onChange={(e) => setAnnForm({ ...annForm, phone: e.target.value })}
+                        className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
+                    />
+                    <input
                         placeholder="UPI ID (e.g. name@okaxis)"
                         value={annForm.upi_id}
                         onChange={(e) => setAnnForm({ ...annForm, upi_id: e.target.value })}
-                        className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
+                        className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs font-mono text-white"
                     />
-                    {provisionInArgilla && (
-                        <input
-                            placeholder="Workspace (e.g. assam_intent_p3)"
-                            value={annForm.workspace_name}
-                            onChange={(e) => setAnnForm({ ...annForm, workspace_name: e.target.value })}
-                            className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
-                        />
-                    )}
                 </div>
 
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -263,7 +245,7 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
                         type="submit"
                         className="w-full sm:w-auto bg-[#2563eb] hover:bg-blue-500 text-white font-semibold px-5 py-2.5 rounded-xl text-xs cursor-pointer"
                     >
-                        {provisionInArgilla ? 'Create & Register' : 'Save Annotator'}
+                        Issue Credentials
                     </button>
                 </div>
             </form>
@@ -278,7 +260,7 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
                         <input
                             value={searchQuery}
                             onChange={(e) => setSearchQuery(e.target.value)}
-                            placeholder="Filter by name, UPI, UUID..."
+                            placeholder="Filter by name, UPI, ID..."
                             className="w-full bg-[#0e1016] border border-white/[0.08] rounded-full pl-8 pr-4 py-2 text-xs text-white"
                         />
                     </div>
@@ -286,9 +268,10 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
 
                 <ul className="divide-y divide-white/[0.06] rounded-2xl bg-[#1e212e] overflow-hidden">
                     {filteredAnnotators.map((row) => {
-                        const isEditing = editingUserId === row.argilla_user_id;
+                        const isEditing = editingUsername === row.username;
+                        const isResetting = resettingUser === row.username;
                         return (
-                            <li key={row.argilla_user_id} className="p-4 transition hover:bg-[#232736]">
+                            <li key={row.id || row.username} className="p-4 transition hover:bg-[#232736]">
                                 {isEditing ? (
                                     <form onSubmit={(e) => handleSaveListEdit(e, row)} className="space-y-3">
                                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -296,11 +279,11 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
                                                 @{row.username}
                                             </span>
                                             <span className="text-[11px] font-mono text-[#8e92a4]">
-                                                {row.argilla_user_id}
+                                                ID #{row.id}
                                             </span>
                                         </div>
 
-                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                                             <input
                                                 required
                                                 placeholder="Full Name"
@@ -311,7 +294,14 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
                                                 className="w-full bg-[#0e1016] border border-white/[0.1] rounded-xl px-3 py-2 text-xs text-white"
                                             />
                                             <input
-                                                required
+                                                placeholder="Phone"
+                                                value={editDraft.phone}
+                                                onChange={(e) =>
+                                                    setEditDraft((prev) => ({ ...prev, phone: e.target.value }))
+                                                }
+                                                className="w-full bg-[#0e1016] border border-white/[0.1] rounded-xl px-3 py-2 text-xs text-white"
+                                            />
+                                            <input
                                                 placeholder="UPI ID"
                                                 value={editDraft.upi_id}
                                                 onChange={(e) =>
@@ -358,7 +348,7 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
                                             <div className="flex items-center justify-end gap-2">
                                                 <button
                                                     type="button"
-                                                    onClick={() => setEditingUserId(null)}
+                                                    onClick={() => setEditingUsername(null)}
                                                     className="px-3 py-1.5 rounded-xl bg-[#2a2e42] hover:bg-[#343952] text-xs text-[#c5c9d6] cursor-pointer"
                                                 >
                                                     Cancel
@@ -372,16 +362,59 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
                                             </div>
                                         </div>
                                     </form>
+                                ) : isResetting ? (
+                                    <form
+                                        onSubmit={(e) => handleResetPassword(e, row.username)}
+                                        className="flex flex-wrap items-center justify-between gap-2.5"
+                                    >
+                                        <span className="text-xs text-white">
+                                            New temp password for <strong className="font-mono">@{row.username}</strong>:
+                                        </span>
+                                        <div className="flex items-center gap-2">
+                                            <input
+                                                required
+                                                minLength={6}
+                                                placeholder="Temporary password"
+                                                value={tempResetPassword}
+                                                onChange={(e) => setTempResetPassword(e.target.value)}
+                                                className="bg-[#0e1016] border border-white/[0.1] rounded-xl px-3 py-1.5 text-xs font-mono text-white"
+                                            />
+                                            <button
+                                                type="submit"
+                                                className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-xs font-semibold text-white cursor-pointer"
+                                            >
+                                                Reset
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setResettingUser(null);
+                                                    setTempResetPassword('');
+                                                }}
+                                                className="px-3 py-1.5 rounded-xl bg-[#2a2e42] text-xs text-[#c5c9d6] cursor-pointer"
+                                            >
+                                                Cancel
+                                            </button>
+                                        </div>
+                                    </form>
                                 ) : (
                                     <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                                         <div className="min-w-0 space-y-1">
                                             <div className="flex flex-wrap items-center gap-2">
                                                 <span className="text-sm font-semibold text-white">{row.full_name}</span>
                                                 <span className="text-xs text-[#8e92a4]">@{row.username}</span>
-                                                <span className="text-xs font-mono text-emerald-400">{row.upi_id}</span>
+                                                <span className="text-xs font-mono text-emerald-400">
+                                                    {row.upi_id || 'No UPI yet'}
+                                                </span>
+                                                {row.must_change_password && (
+                                                    <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-500/15 text-amber-300">
+                                                        Pending First Reset
+                                                    </span>
+                                                )}
                                             </div>
                                             <div className="text-[11px] font-mono text-[#8e92a4] truncate">
-                                                {row.argilla_user_id}
+                                                ID #{row.id}
+                                                {row.phone ? ` · ${row.phone}` : ''}
                                             </div>
                                         </div>
 
@@ -415,6 +448,16 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
                                                     }`}
                                             >
                                                 KYC {row.kyc_verified ? '✓' : '×'}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setResettingUser(row.username);
+                                                    setTempResetPassword('');
+                                                }}
+                                                className="px-2.5 py-1 rounded-full bg-[#252836] hover:bg-[#313547] text-[11px] font-medium text-amber-200 inline-flex items-center gap-1 cursor-pointer"
+                                            >
+                                                <KeyRound className="w-3 h-3" /> Reset PW
                                             </button>
                                             <button
                                                 type="button"
