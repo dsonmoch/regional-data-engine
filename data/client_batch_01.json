@@ -1,0 +1,18 @@
+[
+    {
+        "id": 101,
+        "payload": {
+            "transcript": "মই নতুন অৰ্ডাৰ এটা কৰিব বিচাৰো, ফোন 9864099887"
+        },
+        "is_golden": false,
+        "expected_label": null
+    },
+    {
+        "id": 102,
+        "payload": {
+            "transcript": "Account pora 250 taka katise kintu order confirm hua nai! Call 7002111223 or test@okicici"
+        },
+        "is_golden": true,
+        "expected_label": "Payment_Issue"
+    }
+]

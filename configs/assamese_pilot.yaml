@@ -4,6 +4,12 @@ client_name: "VoiceAI_Pilot_Client"
 payout_per_task_inr: 4.50
 min_golden_accuracy_pct: 85.0
 
+labels:
+  - "Order_Inquiry"
+  - "Complaint"
+  - "Payment_Issue"
+  - "General_Feedback"
+
 # Regex patterns scrubbed before annotators ever view raw text
 pii_patterns:
   - name: "INDIAN_MOBILE"
@@ -36,6 +42,22 @@ prelabel_rules:
     - "broken"
     - "বেয়া"
     - "wrong"
+
+input_mapping:
+  records_path: null
+  text_candidates:
+    - "payload.transcript"
+    - "transcript"
+    - "text"
+    - "raw_text"
+    - "utterance"
+    - "message"
+  id_candidates:
+    - "id"
+    - "task_id"
+    - "utterance_id"
+  golden_field: "is_golden"
+  expected_label_field: "expected_label"
 
 # Label Studio XML template (paste into Project Settings > Labeling Interface)
 label_config_xml: |

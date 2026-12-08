@@ -1,4 +1,5 @@
 import os
+from tabnanny import check
 from typing import Any
 import argilla as rg
 
@@ -18,7 +19,11 @@ def ensure_intent_dataset(
     workspace: str,
     labels: list[str] | None = None,
 ) -> rg.Dataset:
-    existing = client.datasets(name=dataset_name, workspace=workspace)
+    ws = client.workspaces(name=workspace)
+    if ws is None:
+        ws = client.workspaces.add(rg.Workspace(name=workspace))
+
+    existing = client.datasets(name=dataset_name, workspace=ws.name)
     if existing is not None:
         return existing
 
@@ -40,7 +45,7 @@ def ensure_intent_dataset(
             rg.TermsMetadataProperty(name="expected_label", title="Expected Label"),
         ],
     )
-    dataset = rg.Dataset(name=dataset_name, workspace=workspace, settings=settings)
+    dataset = rg.Dataset(name=dataset_name, workspace=ws.name, settings=settings)
     return dataset.create()
 
 
@@ -76,6 +81,7 @@ def push_records_to_argilla(
 
         argilla_records.append(
             rg.Record(
+                id=task_id,
                 fields={"clean_text": item["clean_text"]},
                 metadata=metadata,
                 suggestions=suggestions,
@@ -89,8 +95,9 @@ def push_records_to_argilla(
 
 def fetch_submitted_responses(dataset: rg.Dataset) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for record in dataset.records(status="completed"):
-        responses = record.responses.get("intent", [])
+    query = rg.Query(filter=rg.Filter(("status", "==", "completed")))
+    for record in dataset.records(query=query):
+        responses = record.responses["intent"] if "intent" in record.responses else []
         if not responses:
             continue
         latest_resp = responses[-1]

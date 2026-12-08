@@ -1,17 +1,30 @@
+from collections import Counter
+from datetime import datetime, timezone
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field, field_validator
 import yaml
-from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel
 
+from app.argilla_bridge import fetch_submitted_responses, get_argilla_client
 from app.repository import AnnotationRepository
 
-app = FastAPI(title="Regional Data Factory — QA & Payout Engine", version="0.1.0")
+app = FastAPI(title="Regional Data Factory — QA & Payout Engine", version="0.2.0")
 repo = AnnotationRepository(db_path=os.getenv("DB_PATH", "data/operations.db"))
 CONFIG_DIR = Path(os.getenv("CONFIG_DIR", "configs"))
+
+DEFAULT_PII_PATTERNS: list[dict[str, str]] = [
+    {"pattern": r"(?:\+91[\-\s]?|0)?[6-9]\d{9}\b", "replacement": "[PHONE]"},
+    {"pattern": r"\b\d{4}[\s\-]?\d{4}[\s\-]?\d{4}\b", "replacement": "[AADHAAR]"},
+    {"pattern": r"\b[a-zA-Z0-9.\-_]{2,}@[a-zA-Z0-9]{2,}\b", "replacement": "[UPI_OR_EMAIL]"},
+]
 
 
 class ProjectConfig(BaseModel):
@@ -20,14 +33,115 @@ class ProjectConfig(BaseModel):
     client_name: str
     payout_per_task_inr: float
     min_golden_accuracy_pct: float = 85.0
+    labels: list[str] | None = None
+    pii_patterns: list[dict[str, str]] = Field(default_factory=list)
+
+
+class ArgillaSyncRequest(BaseModel):
+    project_id: int
+    dataset_name: str = Field(..., min_length=1)
+    workspace: str = Field(default="assam_intent_p3", min_length=1)
+
+
+class AnnotatorCreateRequest(BaseModel):
+    argilla_user_id: str = Field(..., min_length=1)
+    username: str = Field(..., min_length=1)
+    full_name: str = Field(..., min_length=1)
+    upi_id: str = Field(..., min_length=3)
+    active: bool = True
+
+
+class PayoutSettleRequest(BaseModel):
+    project_id: int
+    argilla_user_id: str = Field(..., min_length=1)
+    payment_ref: str = Field(..., min_length=1)
+
+
+class DeliverableRecord(BaseModel):
+    task_id: int
+    text: str = Field(..., min_length=1)
+    label: str = Field(..., min_length=1)
+    submitted_at: str
+
+    @field_validator("text", "label")
+    @classmethod
+    def strip_non_empty(cls, v: str) -> str:
+        trimmed = v.strip()
+        if not trimmed:
+            raise ValueError("Field cannot be empty or whitespace")
+        return trimmed
+
+
+def verify_admin_key(
+    request: Request,
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
+    key: str | None = Query(default=None),
+) -> None:
+    expected_key = os.getenv("ADMIN_API_KEY", "").strip()
+    if not expected_key:
+        return
+    provided = x_admin_key or key or ""
+    if not hmac.compare_digest(provided, expected_key):
+        raise HTTPException(status_code=401, detail="Invalid or missing admin API key")
 
 
 def load_project_config(project_id: int) -> ProjectConfig:
-    for cfg_file in CONFIG_DIR.glob("*.yaml"):
-        data = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
-        if data and int(data.get("project_id", -1)) == project_id:
-            return ProjectConfig(**data)
+    if not CONFIG_DIR.exists():
+        raise HTTPException(status_code=404, detail=f"Config directory '{CONFIG_DIR}' not found")
+
+    for cfg_file in sorted(CONFIG_DIR.glob("*.yaml")):
+        raw = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and raw.get("project_id") is not None:
+            try:
+                cfg_pid = int(raw["project_id"])
+            except (TypeError, ValueError):
+                continue
+            if cfg_pid == project_id:
+                return ProjectConfig(**raw)
+
     raise HTTPException(status_code=404, detail=f"No YAML config found for project_id={project_id}")
+
+
+def _scan_unredacted_pii(text: str, patterns: list[dict[str, str]]) -> list[str]:
+    active_patterns = patterns or DEFAULT_PII_PATTERNS
+    hits: list[str] = []
+    for idx, rule in enumerate(active_patterns):
+        pat = rule.get("pattern")
+        if pat and re.search(pat, text):
+            hits.append(rule.get("name") or f"pattern_{idx}")
+    return hits
+
+
+def _validate_and_prepare_export(
+    records: list[dict[str, Any]],
+    cfg: ProjectConfig,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    allowed_labels = set(cfg.labels) if cfg.labels else None
+    validated_rows: list[dict[str, Any]] = []
+    label_counts: Counter[str] = Counter()
+    errors: list[dict[str, Any]] = []
+
+    for row in records:
+        try:
+            item = DeliverableRecord(**row)
+            if allowed_labels is not None and item.label not in allowed_labels:
+                raise ValueError(f"Label '{item.label}' not in allowed project labels")
+            pii_hits = _scan_unredacted_pii(item.text, cfg.pii_patterns)
+            if pii_hits:
+                raise ValueError(f"Potential unredacted PII matched: {', '.join(pii_hits)}")
+            payload = item.model_dump()
+            validated_rows.append(payload)
+            label_counts[item.label] += 1
+        except Exception as exc:
+            errors.append({"task_id": row.get("task_id"), "reason": str(exc)})
+
+    if errors:
+        raise HTTPException(
+            status_code=422,
+            detail={"message": "Export failed pre-export validation", "errors": errors[:25]},
+        )
+
+    return validated_rows, dict(label_counts)
 
 
 @app.get("/health")
@@ -35,85 +149,239 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/webhook/label-studio")
-async def label_studio_webhook(request: Request) -> dict[str, Any]:
-    payload = await request.json()
-    action = payload.get("action")
+@app.post("/sync/argilla", dependencies=[Depends(verify_admin_key)])
+def sync_argilla(req: ArgillaSyncRequest) -> dict[str, Any]:
+    cfg = load_project_config(req.project_id)
 
-    if action not in {"ANNOTATION_CREATED", "ANNOTATION_UPDATED"}:
-        return {"status": "ignored", "action": action}
+    try:
+        client = get_argilla_client()
+        dataset = client.datasets(name=req.dataset_name, workspace=req.workspace)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to connect to Argilla: {exc}") from exc
 
-    task = payload.get("task", {})
-    annotation = payload.get("annotation", {})
-    project = payload.get("project", {})
+    if dataset is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Argilla dataset '{req.dataset_name}' not found in workspace '{req.workspace}'",
+        )
 
-    project_id = int(project.get("id") or task.get("project") or 1)
-    cfg = load_project_config(project_id)
+    try:
+        responses = fetch_submitted_responses(dataset)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to fetch responses from Argilla: {exc}") from exc
 
-    results = annotation.get("result", [])
-    if not results:
-        return {"status": "skipped_empty_annotation", "task_id": task.get("id")}
+    synced_records: list[dict[str, Any]] = []
+    for item in responses:
+        record = repo.upsert_annotation(
+            project_id=req.project_id,
+            task_id=int(item["task_id"]),
+            annotator_email=str(item["annotator_email"]),
+            clean_text=str(item.get("clean_text", "")),
+            human_label=str(item["human_label"]),
+            is_golden=bool(item.get("is_golden", False)),
+            expected_label=item.get("expected_label"),
+            rate_inr=cfg.payout_per_task_inr,
+        )
+        synced_records.append(record)
 
-    # Extract single-choice label from Label Studio payload
-    choices = results[0].get("value", {}).get("choices", [])
-    human_label = choices[0] if choices else "UNLABELED"
-
-    task_data = task.get("data", {})
-    completed_by = annotation.get("completed_by")
-    if isinstance(completed_by, dict):
-        annotator_email = completed_by.get("email") or f"user_{completed_by.get('id', 'unknown')}"
-    elif completed_by is not None:
-        annotator_email = f"user_{completed_by}"
-    else:
-        annotator_email = "user_unknown"
-
-    raw_golden = task_data.get("is_golden", False)
-    if isinstance(raw_golden, str):
-        is_golden = raw_golden.strip().lower() in {"1", "true", "yes"}
-    else:
-        is_golden = bool(raw_golden)
-
-    record = repo.upsert_annotation(
-        project_id=project_id,
-        task_id=int(task["id"]),
-        annotator_email=annotator_email,
-        clean_text=task_data.get("clean_text", ""),
-        human_label=human_label,
-        is_golden=is_golden,
-        expected_label=task_data.get("expected_label"),
-        rate_inr=cfg.payout_per_task_inr,
-    )
-
-    return {"status": "recorded", **record}
+    return {
+        "status": "synced",
+        "project_id": req.project_id,
+        "workspace": req.workspace,
+        "dataset_name": req.dataset_name,
+        "synced_count": len(synced_records),
+        "records": synced_records,
+    }
 
 
-@app.get("/stats")
+@app.get("/stats", dependencies=[Depends(verify_admin_key)])
 def annotator_stats(project_id: int | None = None) -> dict[str, Any]:
     stats = repo.get_annotator_stats(project_id=project_id)
     if project_id is not None:
         cfg = load_project_config(project_id)
         for row in stats:
             acc = row.get("golden_accuracy_pct")
-            row["meets_qa_threshold"] = True if acc is None else acc >= cfg.min_golden_accuracy_pct
+            row["meets_qa_threshold"] = True if acc is None else float(acc) >= cfg.min_golden_accuracy_pct
     return {"annotators": stats}
 
 
-@app.post("/export/{project_id}")
+@app.post("/export/{project_id}", dependencies=[Depends(verify_admin_key)])
 def export_client_dataset(project_id: int) -> dict[str, Any]:
     cfg = load_project_config(project_id)
-    records = repo.fetch_deliverable_records(project_id=project_id)
+    raw_records = repo.fetch_deliverable_records(project_id=project_id)
+    validated_records, label_distribution = _validate_and_prepare_export(raw_records, cfg)
 
     export_dir = Path("exports")
     export_dir.mkdir(parents=True, exist_ok=True)
-    output_path = export_dir / f"{cfg.project_name.lower()}_deliverable.jsonl"
+    base_name = cfg.project_name.lower()
+    output_path = export_dir / f"{base_name}_deliverable.jsonl"
+    manifest_path = export_dir / f"{base_name}_manifest.json"
 
-    with output_path.open("w", encoding="utf-8") as f:
-        for item in records:
-            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    jsonl_lines = [json.dumps(item, ensure_ascii=False) + "\n" for item in validated_records]
+    jsonl_bytes = "".join(jsonl_lines).encode("utf-8")
+    output_path.write_bytes(jsonl_bytes)
+
+    sha256_digest = hashlib.sha256(jsonl_bytes).hexdigest()
+    exported_at = datetime.now(timezone.utc).isoformat()
+    manifest = {
+        "project_id": project_id,
+        "project_name": cfg.project_name,
+        "client_name": cfg.client_name,
+        "exported_at": exported_at,
+        "deliverable_file": output_path.name,
+        "exported_count": len(validated_records),
+        "label_distribution": label_distribution,
+        "sha256": sha256_digest,
+    }
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
     return {
         "project_id": project_id,
         "client_name": cfg.client_name,
-        "exported_count": len(records),
+        "exported_count": len(validated_records),
         "file_path": str(output_path),
+        "manifest_path": str(manifest_path),
+        "sha256": sha256_digest,
     }
+
+
+@app.post("/annotators", dependencies=[Depends(verify_admin_key)])
+def create_or_update_annotator(req: AnnotatorCreateRequest) -> dict[str, Any]:
+    annotator = repo.upsert_annotator(
+        argilla_user_id=req.argilla_user_id,
+        username=req.username,
+        full_name=req.full_name,
+        upi_id=req.upi_id,
+        active=req.active,
+    )
+    return {"status": "ok", "annotator": annotator}
+
+
+@app.get("/annotators", dependencies=[Depends(verify_admin_key)])
+def get_annotators() -> dict[str, Any]:
+    return {"annotators": repo.list_annotators()}
+
+
+@app.get("/payouts/unpaid", dependencies=[Depends(verify_admin_key)])
+def get_unpaid_payouts(project_id: int | None = None) -> dict[str, Any]:
+    if project_id is not None:
+        load_project_config(project_id)
+    return {"unpaid_payouts": repo.get_unpaid_payouts(project_id=project_id)}
+
+
+@app.post("/payouts/settle", dependencies=[Depends(verify_admin_key)])
+def settle_payout(req: PayoutSettleRequest) -> dict[str, Any]:
+    cfg = load_project_config(req.project_id)
+    return repo.settle_payout(
+        project_id=req.project_id,
+        argilla_user_id=req.argilla_user_id,
+        payment_ref=req.payment_ref,
+        min_golden_accuracy_pct=cfg.min_golden_accuracy_pct,
+    )
+
+
+@app.get("/payouts/batches", dependencies=[Depends(verify_admin_key)])
+def get_payout_batches(project_id: int | None = None) -> dict[str, Any]:
+    return {"batches": repo.list_payout_batches(project_id=project_id)}
+
+
+@app.get("/ops", response_class=HTMLResponse, dependencies=[Depends(verify_admin_key)])
+def ops_dashboard() -> str:
+    return """
+            <!DOCTYPE html>
+            <html lang="en">
+            <head>
+            <meta charset="UTF-8" />
+            <title>Annotator & Payout Ops</title>
+            <style>
+                body { font-family: system-ui, sans-serif; max-width: 1000px; margin: 2rem auto; padding: 0 1rem; background: #0f172a; color: #e2e8f0; }
+                h1, h2 { margin-top: 1.5rem; }
+                .row { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 1rem; }
+                input, button { padding: 0.5rem 0.75rem; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; }
+                button { background: #2563eb; border-color: #2563eb; cursor: pointer; font-weight: 600; }
+                button:hover { background: #1d4ed8; }
+                table { width: 100%; border-collapse: collapse; margin-top: 0.5rem; background: #1e293b; }
+                th, td { border: 1px solid #334155; padding: 0.5rem 0.65rem; text-align: left; font-size: 0.9rem; }
+                th { background: #020617; }
+                pre { background: #020617; padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }
+            </style>
+            </head>
+            <body>
+            <h1>Regional Data Factory — Annotator & Payout Ops</h1>
+
+            <h2>1. Register / Update Annotator</h2>
+            <div class="row">
+                <input id="annUserId" placeholder="Argilla User ID / annotator_email (e.g. user_1 or UUID)" size="34" />
+                <input id="annUsername" placeholder="Username (e.g. annotator_1)" />
+                <input id="annFullName" placeholder="Full Name (e.g. Ritu Das)" />
+                <input id="annUpi" placeholder="UPI ID (e.g. ritudas@okaxis)" />
+                <button onclick="saveAnnotator()">Save Annotator</button>
+            </div>
+
+            <h2>2. Project Actions</h2>
+            <div class="row">
+                <input id="projectId" type="number" value="3" style="width: 90px;" />
+                <input id="datasetName" placeholder="Argilla dataset name" size="28" />
+                <input id="workspaceName" value="assam_intent_p3" size="20" />
+                <button onclick="syncArgilla()">Sync Argilla</button>
+                <button onclick="refreshAll()">Refresh Stats & Payouts</button>
+                <button onclick="exportJsonl()">Export JSONL</button>
+            </div>
+
+            <h2>3. Annotator QA & Payout Summary</h2>
+            <table id="statsTable">
+                <thead>
+                <tr>
+                    <th>ID</th><th>Username</th><th>Name</th><th>UPI</th>
+                    <th>Submitted</th><th>Golden Acc %</th><th>QA Pass</th>
+                    <th>Total ₹</th><th>Unpaid ₹</th><th>Paid ₹</th>
+                </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+
+            <h2>4. Unpaid Payouts & Settle</h2>
+            <div class="row">
+                <input id="settleUserId" placeholder="Annotator ID to settle" size="30" />
+                <input id="paymentRef" placeholder="UPI UTR / Payment Ref" size="24" />
+                <button onclick="settlePayout()">Mark Paid</button>
+            </div>
+            <table id="unpaidTable">
+                <thead>
+                <tr><th>Project</th><th>User ID</th><th>Name</th><th>UPI ID</th><th>Tasks</th><th>Unpaid ₹</th></tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+
+            <h2>Log</h2>
+            <pre id="log">Ready.</pre>
+
+            <script>
+                const logEl = document.getElementById("log");
+                const log = (msg) => { logEl.textContent = typeof msg === "string" ? msg : JSON.stringify(msg, null, 2); };
+                const pid = () => Number(document.getElementById("projectId").value || 3);
+
+                async function saveAnnotator() {
+                const body = {
+                    argilla_user_id: document.getElementById("annUserId").value.trim(),
+                    username: document.getElementById("annUsername").value.trim(),
+                    full_name: document.getElementById("annFullName").value.trim(),
+                    upi_id: document.getElementById("annUpi").value.trim(),
+                    active: true
+                };
+                const res = await fetch("/annotators", {
+                    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+                });
+                log(await res.json());
+                await refreshAll();
+                }
+
+                async function syncArgilla() {
+                const body = {
+                    project_id: pid(),
+                    dataset_name: document.getElementById("datasetName").value.trim(),
+                    workspace: document.getElementById("workspaceName").value.trim() || "assam_intent_p3"
+                };"""
