@@ -1,8 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import { Upload } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import MultiSelectDropdown from './MultiSelectDropdown';
 
 export default function ProjectsArgillaTab({
+    canManageProjects = true,
     projectId,
     setProjectId,
     projects,
@@ -15,141 +17,204 @@ export default function ProjectsArgillaTab({
         name: '',
         client_name: '',
         task_type: 'classification',
+        labels_csv: 'Positive, Neutral, Negative',
+        guidelines_md: '',
         rate_per_task_inr: 4.5,
-        min_golden_accuracy: 0.85,
+        min_golden_accuracy_pct: 85,
         overlap_count: 2,
     });
-    const [newWorkspaceName, setNewWorkspaceName] = useState('');
-    const [selectedUsers, setSelectedUsers] = useState([]);
-    const [selectedWorkspaces, setSelectedWorkspaces] = useState(['assam_intent_p3']);
-    const [syncForm, setSyncForm] = useState({
-        dataset_name: '',
-        workspace: 'assam_intent_p3',
-    });
 
-    const userOptions = useMemo(
+    const [assignedWorkers, setAssignedWorkers] = useState([]);
+    const [selectedUserIds, setSelectedUserIds] = useState([]);
+    const [jsonlInput, setJsonlInput] = useState('');
+
+    const activeProject = useMemo(
+        () => projects.find((p) => Number(p.id) === Number(projectId)) || null,
+        [projects, projectId]
+    );
+
+    const annotatorOptions = useMemo(
         () =>
             (workspacesData.users || []).map((u) => ({
-                value: u.username,
-                label: u.username,
-                sublabel: u.role ? String(u.role).replace('Role.', '') : 'argilla user',
+                value: String(u.id),
+                label: `${u.full_name || u.username} (@${u.username})`,
+                sublabel: `User ID #${u.id}`,
             })),
         [workspacesData.users]
     );
 
-    const workspaceList = useMemo(
-        () =>
-            workspacesData.workspaces?.length
-                ? workspacesData.workspaces
-                : ['default', 'assam_intent_p3'],
-        [workspacesData.workspaces]
-    );
-
-    const workspaceOptions = useMemo(
-        () => workspaceList.map((ws) => ({ value: ws, label: ws })),
-        [workspaceList]
-    );
+    useEffect(() => {
+        if (!projectId) return;
+        apiRequest(`/projects/${Number(projectId)}/assignments`)
+            .then((res) => setAssignedWorkers(res.assignments || []))
+            .catch(() => setAssignedWorkers([]));
+    }, [projectId, projects]);
 
     const handleCreateProject = async (e) => {
         e.preventDefault();
-        try {
-            const res = await apiRequest('/projects', {
-                method: 'POST',
-                body: {
-                    ...newProject,
-                    rate_per_task_inr: Number(newProject.rate_per_task_inr),
-                    min_golden_accuracy: Number(newProject.min_golden_accuracy),
-                    overlap_count: Number(newProject.overlap_count),
-                },
-            });
-            notify('success', `Created project #${res.project_id} (${res.name}).`);
-            setNewProject({ ...newProject, name: '', client_name: '' });
-            await onRefreshProjects();
-        } catch (err) {
-            notify('error', err.message);
-        }
-    };
-
-    const handleCreateWorkspace = async (e) => {
-        e.preventDefault();
-        if (!newWorkspaceName.trim()) return;
-        try {
-            const res = await apiRequest('/argilla/workspaces', {
-                method: 'POST',
-                body: { name: newWorkspaceName.trim() },
-            });
-            notify('success', `Workspace '${res.workspace}' is ready.`);
-            setNewWorkspaceName('');
-            await onRefreshProjects();
-        } catch (err) {
-            notify('error', err.message);
-        }
-    };
-
-    const handleBulkAssignWorkspaces = async (e) => {
-        e.preventDefault();
-        if (!selectedUsers.length || !selectedWorkspaces.length) {
-            notify('error', 'Select at least one user and one workspace.');
+        if (!canManageProjects) {
+            notify('error', 'Manage Projects permission is required.');
             return;
         }
         try {
-            const res = await apiRequest('/argilla/users/assign-workspaces', {
+            const labels = newProject.labels_csv
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean);
+
+            const res = await apiRequest('/projects', {
                 method: 'POST',
                 body: {
-                    usernames: selectedUsers,
-                    workspace_names: selectedWorkspaces,
+                    name: newProject.name.trim(),
+                    client_name: newProject.client_name.trim(),
+                    task_type: newProject.task_type,
+                    labels,
+                    guidelines_md: newProject.guidelines_md.trim(),
+                    rate_per_task_inr: Number(newProject.rate_per_task_inr),
+                    min_golden_accuracy_pct: Number(newProject.min_golden_accuracy_pct),
+                    overlap_count: Number(newProject.overlap_count),
                 },
             });
-            notify(
-                'success',
-                `Assigned ${selectedUsers.length} user(s) across ${selectedWorkspaces.length} workspace(s) (${res.count} links).`
-            );
+
+            const created = res.project;
+            notify('success', `Created project #${created.id} (${created.name}).`);
+            setProjectId(created.id);
+            setNewProject({
+                ...newProject,
+                name: '',
+                client_name: '',
+                guidelines_md: '',
+            });
             await onRefreshProjects();
         } catch (err) {
             notify('error', err.message);
         }
     };
 
-    const handleSyncArgilla = async (e) => {
+    const handleAssignAnnotators = async (e) => {
         e.preventDefault();
+        if (!canManageProjects) {
+            notify('error', 'Manage Projects permission is required.');
+            return;
+        }
+        if (!selectedUserIds.length) {
+            notify('error', 'Select at least one annotator to assign.');
+            return;
+        }
         try {
-            const res = await apiRequest('/sync/argilla', {
+            const res = await apiRequest(`/projects/${Number(projectId)}/assignments`, {
                 method: 'POST',
                 body: {
-                    project_id: Number(projectId),
-                    dataset_name: syncForm.dataset_name.trim(),
-                    workspace: syncForm.workspace,
+                    user_ids: selectedUserIds.map((id) => Number(id)),
                 },
             });
-            notify('success', `Synced ${res.synced_count} records from '${res.dataset_name}'.`);
-            await onRefreshOverview();
+            setAssignedWorkers(res.assignments || []);
+            setSelectedUserIds([]);
+            notify('success', `Assigned ${res.added} annotator(s) to Project #${projectId}.`);
+            await onRefreshProjects();
         } catch (err) {
             notify('error', err.message);
+        }
+    };
+
+    const handleJsonlFileUpload = (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => setJsonlInput(String(reader.result || ''));
+        reader.readAsText(file);
+    };
+
+    const handleImportTasks = async (e) => {
+        e.preventDefault();
+        if (!canManageProjects) {
+            notify('error', 'Manage Projects permission is required.');
+            return;
+        }
+        if (!jsonlInput.trim()) {
+            notify('error', 'Paste JSONL rows or upload a .jsonl/.txt file first.');
+            return;
+        }
+        try {
+            const lines = jsonlInput
+                .split('\n')
+                .map((l) => l.trim())
+                .filter(Boolean);
+
+            const tasks = lines.map((line, idx) => {
+                if (line.startsWith('{')) {
+                    return JSON.parse(line);
+                }
+                return { external_ref: `row_${idx + 1}`, text: line };
+            });
+
+            const res = await apiRequest(`/projects/${Number(projectId)}/tasks/import`, {
+                method: 'POST',
+                body: { tasks },
+            });
+            setJsonlInput('');
+            notify('success', `Imported ${res.imported_count} tasks into Project #${projectId}.`);
+            await Promise.all([onRefreshProjects(), onRefreshOverview()]);
+        } catch (err) {
+            notify('error', `Import failed: ${err.message}`);
         }
     };
 
     return (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5">
-            {/* Left: Project Selector & Creation */}
+            {/* Left: Create & Select Project */}
             <form
                 onSubmit={handleCreateProject}
                 className="lg:col-span-5 bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3"
             >
-                <h2 className="text-base font-medium text-white">Create Project</h2>
+                <h2 className="text-base font-medium text-white">Create Annotation Project</h2>
                 <input
                     required
-                    placeholder="Project name (e.g. Assamese Intent P4)"
+                    placeholder="Project name (e.g. Assamese Intent Batch 1)"
                     value={newProject.name}
                     onChange={(e) => setNewProject({ ...newProject, name: e.target.value })}
                     className="w-full bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
                 />
-                <input
-                    required
-                    placeholder="Client name"
-                    value={newProject.client_name}
-                    onChange={(e) => setNewProject({ ...newProject, client_name: e.target.value })}
-                    className="w-full bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
-                />
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                        required
+                        placeholder="Client name"
+                        value={newProject.client_name}
+                        onChange={(e) => setNewProject({ ...newProject, client_name: e.target.value })}
+                        className="w-full bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
+                    />
+                    <select
+                        value={newProject.task_type}
+                        onChange={(e) => setNewProject({ ...newProject, task_type: e.target.value })}
+                        className="w-full bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
+                    >
+                        <option value="classification">Classification</option>
+                        <option value="rlhf_pair">RLHF Pair (A vs B)</option>
+                    </select>
+                </div>
+
+                <div>
+                    <label className="text-[11px] text-[#8e92a4]">Allowed Labels (comma-separated)</label>
+                    <input
+                        required
+                        placeholder="Positive, Neutral, Negative"
+                        value={newProject.labels_csv}
+                        onChange={(e) => setNewProject({ ...newProject, labels_csv: e.target.value })}
+                        className="w-full mt-1 bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2 text-xs text-white"
+                    />
+                </div>
+
+                <div>
+                    <label className="text-[11px] text-[#8e92a4]">Annotator Guidelines (shown in Studio)</label>
+                    <textarea
+                        rows={2}
+                        placeholder="Instructions for annotators..."
+                        value={newProject.guidelines_md}
+                        onChange={(e) => setNewProject({ ...newProject, guidelines_md: e.target.value })}
+                        className="w-full mt-1 bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2 text-xs text-white"
+                    />
+                </div>
+
                 <div className="grid grid-cols-3 gap-2">
                     <div>
                         <label className="text-[11px] text-[#8e92a4]">Rate ₹/task</label>
@@ -164,15 +229,15 @@ export default function ProjectsArgillaTab({
                         />
                     </div>
                     <div>
-                        <label className="text-[11px] text-[#8e92a4]">Min Golden</label>
+                        <label className="text-[11px] text-[#8e92a4]">Min Golden %</label>
                         <input
                             type="number"
-                            step="0.05"
+                            step="1"
                             min="0"
-                            max="1"
-                            value={newProject.min_golden_accuracy}
+                            max="100"
+                            value={newProject.min_golden_accuracy_pct}
                             onChange={(e) =>
-                                setNewProject({ ...newProject, min_golden_accuracy: e.target.value })
+                                setNewProject({ ...newProject, min_golden_accuracy_pct: e.target.value })
                             }
                             className="w-full mt-1 bg-[#0e1016] border border-white/[0.08] rounded-xl px-3 py-2 text-xs text-white"
                         />
@@ -199,7 +264,7 @@ export default function ProjectsArgillaTab({
                 </button>
 
                 <div className="pt-3 border-t border-white/[0.06] space-y-2">
-                    <div className="text-xs text-[#8e92a4]">Projects ({projects.length})</div>
+                    <div className="text-xs text-[#8e92a4]">Projects ({projects.length}) — click to select</div>
                     {projects.map((p) => (
                         <div
                             key={p.id}
@@ -210,10 +275,12 @@ export default function ProjectsArgillaTab({
                                 }`}
                         >
                             <div className="min-w-0">
-                                <span className="font-semibold">
+                                <div className="font-semibold truncate">
                                     #{p.id} {p.name}
-                                </span>
-                                <span className="text-[#8e92a4] ml-1.5">· {p.client_name}</span>
+                                </div>
+                                <div className="text-[10px] text-[#8e92a4]">
+                                    {p.open_tasks ?? 0}/{p.total_tasks ?? 0} open · {p.assigned_workers ?? 0} annotators
+                                </div>
                             </div>
                             <span className="text-emerald-400 font-semibold shrink-0">
                                 ₹{p.rate_per_task_inr}
@@ -223,88 +290,96 @@ export default function ProjectsArgillaTab({
                 </div>
             </form>
 
-            {/* Right: Multiselect Workspaces & Dataset Sync */}
+            {/* Right: Assign Annotators & Import Dataset */}
             <div className="lg:col-span-7 space-y-4 sm:space-y-5">
                 <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-4">
-                    <h2 className="text-base font-medium text-white">
-                        Argilla Workspaces &amp; Bulk User Assignment
-                    </h2>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="text-base font-medium text-white">
+                            Assign Annotators to Project #{projectId}
+                        </h2>
+                        {activeProject && (
+                            <span className="text-[11px] text-[#8e92a4]">
+                                Labels: {(activeProject.labels || []).join(', ') || 'None'}
+                            </span>
+                        )}
+                    </div>
 
-                    <form onSubmit={handleCreateWorkspace} className="flex flex-col sm:flex-row gap-2">
-                        <input
-                            placeholder="New workspace slug (e.g. assam_regional_language)"
-                            value={newWorkspaceName}
-                            onChange={(e) => setNewWorkspaceName(e.target.value)}
-                            className="flex-1 bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
+                    <div className="flex flex-wrap gap-1.5">
+                        {assignedWorkers.map((w) => (
+                            <span
+                                key={w.id}
+                                className="px-2.5 py-1 rounded-full text-[11px] bg-blue-500/15 text-blue-200 border border-blue-500/25"
+                            >
+                                {w.full_name} (@{w.username})
+                            </span>
+                        ))}
+                        {assignedWorkers.length === 0 && (
+                            <span className="text-xs text-[#8e92a4]">
+                                No annotators assigned yet — workers will not see this project in Studio until assigned.
+                            </span>
+                        )}
+                    </div>
+
+                    <form onSubmit={handleAssignAnnotators} className="space-y-3">
+                        <MultiSelectDropdown
+                            label="Select Annotators"
+                            placeholder="Choose annotators..."
+                            options={annotatorOptions}
+                            selected={selectedUserIds}
+                            onChange={setSelectedUserIds}
                         />
-                        <button
-                            type="submit"
-                            className="bg-[#252836] hover:bg-[#313547] text-white font-medium px-4 py-2.5 rounded-xl text-xs cursor-pointer shrink-0"
-                        >
-                            Create Workspace
-                        </button>
-                    </form>
-
-                    <form onSubmit={handleBulkAssignWorkspaces} className="space-y-3 pt-1">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                            <MultiSelectDropdown
-                                label="Annotators (Multiselect)"
-                                placeholder="Select annotators..."
-                                options={userOptions}
-                                selected={selectedUsers}
-                                onChange={setSelectedUsers}
-                            />
-                            <MultiSelectDropdown
-                                label="Workspaces (Multiselect)"
-                                placeholder="Select workspaces..."
-                                options={workspaceOptions}
-                                selected={selectedWorkspaces}
-                                onChange={setSelectedWorkspaces}
-                            />
-                        </div>
-
                         <button
                             type="submit"
                             className="w-full sm:w-auto bg-[#2563eb] hover:bg-blue-500 text-white font-semibold px-5 py-2.5 rounded-xl text-xs cursor-pointer transition"
                         >
-                            Assign Selected ({selectedUsers.length} × {selectedWorkspaces.length})
+                            Assign Selected ({selectedUserIds.length})
                         </button>
                     </form>
                 </div>
 
                 <form
-                    onSubmit={handleSyncArgilla}
+                    onSubmit={handleImportTasks}
                     className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3"
                 >
-                    <h2 className="text-base font-medium text-white">
-                        Sync Argilla Dataset (Project #{projectId})
-                    </h2>
-                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                        <input
-                            required
-                            placeholder="Argilla dataset name"
-                            value={syncForm.dataset_name}
-                            onChange={(e) => setSyncForm({ ...syncForm, dataset_name: e.target.value })}
-                            className="sm:col-span-6 bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
-                        />
-                        <select
-                            value={syncForm.workspace}
-                            onChange={(e) => setSyncForm({ ...syncForm, workspace: e.target.value })}
-                            className="sm:col-span-4 bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
-                        >
-                            {workspaceList.map((ws) => (
-                                <option key={ws} value={ws}>
-                                    {ws}
-                                </option>
-                            ))}
-                        </select>
-                        <button
-                            type="submit"
-                            className="sm:col-span-2 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-4 py-2.5 rounded-xl text-xs cursor-pointer"
-                        >
-                            Sync
-                        </button>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="text-base font-medium text-white">
+                            Import Dataset Tasks (Project #{projectId})
+                        </h2>
+                        <label className="inline-flex items-center gap-1.5 text-xs text-blue-300 hover:text-blue-200 cursor-pointer">
+                            <Upload className="w-3.5 h-3.5" />
+                            <span>Load .jsonl / .txt file</span>
+                            <input
+                                type="file"
+                                accept=".jsonl,.json,.txt"
+                                onChange={handleJsonlFileUpload}
+                                className="hidden"
+                            />
+                        </label>
                     </div>
+
+                    <p className="text-[11px] text-[#8e92a4]">
+                        Paste 1 JSON object per line (or plain text lines). Include{' '}
+                        <code className="text-white">&quot;is_golden&quot;: true</code> and{' '}
+                        <code className="text-white">&quot;expected_label&quot;</code> for hidden QA checks.
+                    </p>
+
+                    <textarea
+                        rows={7}
+                        placeholder={
+                            '{"external_ref":"item_1","text":"মই আজি গুৱাহাটীলৈ যাম","is_golden":false}\n' +
+                            '{"external_ref":"gold_1","text":"আপোনাৰ সেৱা বহুত ভাল লাগিল","is_golden":true,"expected_label":"Positive"}'
+                        }
+                        value={jsonlInput}
+                        onChange={(e) => setJsonlInput(e.target.value)}
+                        className="w-full bg-[#0e1016] border border-white/[0.08] rounded-xl p-3.5 text-xs font-mono text-white"
+                    />
+
+                    <button
+                        type="submit"
+                        className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-5 py-2.5 rounded-xl text-xs cursor-pointer transition"
+                    >
+                        Import into Queue
+                    </button>
                 </form>
             </div>
         </div>
