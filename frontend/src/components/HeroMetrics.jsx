@@ -1,4 +1,5 @@
 export default function HeroMetrics({
+    currentUser,
     annotatorsCount,
     compliantCount,
     kappaInfo,
@@ -18,11 +19,16 @@ export default function HeroMetrics({
             ? `${Math.round((totalPaid / (totalPaid + totalUnpaid)) * 100)}%`
             : '100%';
 
+    const displayName =
+        currentUser?.full_name?.trim()?.split(/\s+/)[0] ||
+        currentUser?.username ||
+        'User';
+
     return (
         <section className="flex flex-col xl:flex-row xl:items-end justify-between gap-5 sm:gap-6">
             <div className="space-y-3.5 sm:space-y-4 w-full xl:max-w-2xl">
                 <h1 className="text-2xl sm:text-3xl lg:text-[34px] font-semibold tracking-tight text-white">
-                    Welcome in, Davidson
+                    Welcome in, {displayName}
                 </h1>
 
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">

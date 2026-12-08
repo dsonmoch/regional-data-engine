@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { apiRequest, getApiConfig, setApiConfig } from './api/client';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { apiRequest, clearAuthSession, getApiConfig } from './api/client';
+import LoginScreen from './components/LoginScreen';
 import HeaderBar from './components/HeaderBar';
 import HeroMetrics from './components/HeroMetrics';
 import OverviewTab from './components/OverviewTab';
@@ -8,10 +9,10 @@ import AnnotatorsTab from './components/AnnotatorsTab';
 import PayoutsTab from './components/PayoutsTab';
 import OperationsTab from './components/OperationsTab';
 
+const NOTIFICATION_TIMEOUT_MS = 5000;
+
 export default function App() {
-  const initialCfg = getApiConfig();
-  const [baseUrl, setBaseUrl] = useState(initialCfg.baseUrl);
-  const [adminKey, setAdminKey] = useState(initialCfg.adminKey);
+  const [currentUser, setCurrentUser] = useState(() => getApiConfig().user);
   const [activeTab, setActiveTab] = useState('overview');
   const [projectId, setProjectId] = useState(3);
   const [statusBanner, setStatusBanner] = useState(null);
@@ -30,10 +31,53 @@ export default function App() {
   const [exportResult, setExportResult] = useState(null);
   const [backupResult, setBackupResult] = useState(null);
   const [auditLogs, setAuditLogs] = useState([]);
+  const [panelUsers, setPanelUsers] = useState([]);
 
-  const notify = useCallback((type, message) => {
-    setStatusBanner({ type, message });
+  const bannerTimerRef = useRef(null);
+  const isOwner = currentUser?.role === 'owner';
+
+  const clearBannerTimer = useCallback(() => {
+    if (bannerTimerRef.current) {
+      clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = null;
+    }
   }, []);
+
+  const notify = useCallback(
+    (type, message, timeoutMs = NOTIFICATION_TIMEOUT_MS) => {
+      clearBannerTimer();
+      setStatusBanner({ type, message });
+      if (timeoutMs > 0) {
+        bannerTimerRef.current = setTimeout(() => {
+          setStatusBanner(null);
+          bannerTimerRef.current = null;
+        }, timeoutMs);
+      }
+    },
+    [clearBannerTimer]
+  );
+
+  const dismissBanner = useCallback(() => {
+    clearBannerTimer();
+    setStatusBanner(null);
+  }, [clearBannerTimer]);
+
+  useEffect(() => {
+    return () => {
+      clearBannerTimer();
+    };
+  }, [clearBannerTimer]);
+
+  const handleLogout = useCallback(() => {
+    clearBannerTimer();
+    clearAuthSession();
+    setCurrentUser(null);
+    setPanelUsers([]);
+    setExportResult(null);
+    setBackupResult(null);
+    setAdjudicateLabels({});
+    setStatusBanner(null);
+  }, [clearBannerTimer]);
 
   const loadOverviewAndQa = useCallback(async () => {
     const [projRes, statsRes, adjRes] = await Promise.all([
@@ -87,47 +131,81 @@ export default function App() {
     setAuditLogs(res.audit_logs || []);
   }, []);
 
+  const loadPanelUsers = useCallback(async () => {
+    if (!isOwner) {
+      setPanelUsers([]);
+      return;
+    }
+    const res = await apiRequest('/auth/users').catch(() => ({ users: [] }));
+    setPanelUsers(res.users || []);
+  }, [isOwner]);
+
   const loadServerStatus = useCallback(async () => {
     const res = await apiRequest('/ops/status');
     setServerStatus(res);
   }, []);
 
+  const currentUsername = currentUser?.username || null;
+
   const refreshAllData = useCallback(async () => {
+    if (!currentUsername) return;
     setLoading(true);
     try {
+      try {
+        const meRes = await apiRequest('/auth/me');
+        if (meRes?.user) {
+          setCurrentUser((prev) =>
+            JSON.stringify(prev) === JSON.stringify(meRes.user) ? prev : meRes.user
+          );
+          sessionStorage.setItem('indicops_user', JSON.stringify(meRes.user));
+        }
+      } catch (meErr) {
+        const meMsg = String(meErr.message || '');
+        if (meMsg.includes('401') || meMsg.toLowerCase().includes('expired')) {
+          handleLogout();
+          notify('error', 'Session expired. Please sign in again.');
+          return;
+        }
+      }
+
       await Promise.all([
         loadOverviewAndQa(),
         loadProjectsAndArgilla(),
         loadAnnotators(),
         loadPayouts(),
         loadOps(),
+        loadPanelUsers(),
         loadServerStatus(),
       ]);
     } catch (err) {
-      notify('error', err.message);
+      notify('error', String(err.message || 'Failed to load dashboard data'));
     } finally {
       setLoading(false);
     }
   }, [
+    currentUsername,
     loadOverviewAndQa,
     loadProjectsAndArgilla,
     loadAnnotators,
     loadPayouts,
     loadOps,
+    loadPanelUsers,
     loadServerStatus,
+    handleLogout,
     notify,
   ]);
 
   useEffect(() => {
-    refreshAllData();
-  }, [refreshAllData]);
+    if (currentUsername) {
+      refreshAllData();
+    }
+  }, [currentUsername, refreshAllData]);
 
-  const handleSaveAuth = (e) => {
-    e.preventDefault();
-    setApiConfig({ baseUrl, adminKey });
-    notify('success', 'API base URL and Admin Key updated for this session.');
-    refreshAllData();
-  };
+  useEffect(() => {
+    if (currentUser) {
+      refreshAllData();
+    }
+  }, [currentUser, refreshAllData]);
 
   const handleAdjudicate = async (taskId) => {
     const finalLabel = (adjudicateLabels[taskId] || '').trim();
@@ -189,26 +267,43 @@ export default function App() {
     [annotators]
   );
 
+  if (!currentUser) {
+    return (
+      <LoginScreen
+        onLoginSuccess={(user) => {
+          setCurrentUser(user);
+          setActiveTab('overview');
+          notify('success', `Signed in as ${user.full_name} (${user.role}).`);
+        }}
+      />
+    );
+  }
+
+  const perms = currentUser.permissions || {};
+  const canSettlePayouts = isOwner || Boolean(perms.settle_payouts);
+  const canManageProjects = isOwner || Boolean(perms.manage_projects);
+  const canManageAnnotators = isOwner || Boolean(perms.manage_annotators);
+  const canAdjudicateQa = isOwner || Boolean(perms.adjudicate_qa);
+
   return (
     <div className="min-h-screen bg-[#0c0d12] text-[#f4f5f7] pb-12 overflow-x-hidden">
       <HeaderBar
+        currentUser={currentUser}
+        onLogout={handleLogout}
         activeTab={activeTab}
         setActiveTab={setActiveTab}
         projectId={projectId}
         setProjectId={setProjectId}
-        baseUrl={baseUrl}
-        setBaseUrl={setBaseUrl}
-        adminKey={adminKey}
-        setAdminKey={setAdminKey}
-        onSaveAuth={handleSaveAuth}
+        serverStatus={serverStatus}
         onRefresh={refreshAllData}
         loading={loading}
         statusBanner={statusBanner}
-        onDismissBanner={() => setStatusBanner(null)}
+        onDismissBanner={dismissBanner}
       />
 
       <main className="w-full max-w-[1380px] mx-auto px-4 sm:px-6 mt-5 sm:mt-6 space-y-5 sm:space-y-6">
         <HeroMetrics
+          currentUser={currentUser}
           annotatorsCount={annotators.length}
           compliantCount={compliantAnnotatorsCount}
           kappaInfo={kappaInfo}
@@ -221,6 +316,8 @@ export default function App() {
 
         {activeTab === 'overview' && (
           <OverviewTab
+            currentUser={currentUser}
+            canAdjudicateQa={canAdjudicateQa}
             projectId={projectId}
             serverStatus={serverStatus}
             stats={stats}
@@ -242,6 +339,7 @@ export default function App() {
 
         {activeTab === 'projects' && (
           <ProjectsArgillaTab
+            canManageProjects={canManageProjects}
             projectId={projectId}
             setProjectId={setProjectId}
             projects={projects}
@@ -254,6 +352,7 @@ export default function App() {
 
         {activeTab === 'annotators' && (
           <AnnotatorsTab
+            canManageAnnotators={canManageAnnotators}
             annotators={annotators}
             onRefreshAnnotators={loadAnnotators}
             notify={notify}
@@ -262,6 +361,7 @@ export default function App() {
 
         {activeTab === 'payouts' && (
           <PayoutsTab
+            canSettle={canSettlePayouts}
             projectId={projectId}
             unpaidPayouts={unpaidPayouts}
             payoutBatches={payoutBatches}
@@ -272,12 +372,16 @@ export default function App() {
 
         {activeTab === 'ops' && (
           <OperationsTab
+            currentUser={currentUser}
             projectId={projectId}
+            panelUsers={panelUsers}
+            onRefreshPanelUsers={loadPanelUsers}
             exportResult={exportResult}
             backupResult={backupResult}
             auditLogs={auditLogs}
             onExport={handleExport}
             onBackup={handleBackup}
+            notify={notify}
           />
         )}
       </main>

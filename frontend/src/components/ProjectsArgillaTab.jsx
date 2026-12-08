@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { apiRequest } from '../api/client';
+import MultiSelectDropdown from './MultiSelectDropdown';
 
 export default function ProjectsArgillaTab({
     projectId,
@@ -19,14 +20,35 @@ export default function ProjectsArgillaTab({
         overlap_count: 2,
     });
     const [newWorkspaceName, setNewWorkspaceName] = useState('');
-    const [assignForm, setAssignForm] = useState({
-        username: '',
-        workspace_name: 'assam_intent_p3',
-    });
+    const [selectedUsers, setSelectedUsers] = useState([]);
+    const [selectedWorkspaces, setSelectedWorkspaces] = useState(['assam_intent_p3']);
     const [syncForm, setSyncForm] = useState({
         dataset_name: '',
         workspace: 'assam_intent_p3',
     });
+
+    const userOptions = useMemo(
+        () =>
+            (workspacesData.users || []).map((u) => ({
+                value: u.username,
+                label: u.username,
+                sublabel: u.role ? String(u.role).replace('Role.', '') : 'argilla user',
+            })),
+        [workspacesData.users]
+    );
+
+    const workspaceList = useMemo(
+        () =>
+            workspacesData.workspaces?.length
+                ? workspacesData.workspaces
+                : ['default', 'assam_intent_p3'],
+        [workspacesData.workspaces]
+    );
+
+    const workspaceOptions = useMemo(
+        () => workspaceList.map((ws) => ({ value: ws, label: ws })),
+        [workspaceList]
+    );
 
     const handleCreateProject = async (e) => {
         e.preventDefault();
@@ -64,14 +86,24 @@ export default function ProjectsArgillaTab({
         }
     };
 
-    const handleAssignWorkspace = async (e) => {
+    const handleBulkAssignWorkspaces = async (e) => {
         e.preventDefault();
+        if (!selectedUsers.length || !selectedWorkspaces.length) {
+            notify('error', 'Select at least one user and one workspace.');
+            return;
+        }
         try {
-            const res = await apiRequest('/argilla/users/assign-workspace', {
+            const res = await apiRequest('/argilla/users/assign-workspaces', {
                 method: 'POST',
-                body: assignForm,
+                body: {
+                    usernames: selectedUsers,
+                    workspace_names: selectedWorkspaces,
+                },
             });
-            notify('success', `Assigned '${res.username}' to '${res.workspace}'.`);
+            notify(
+                'success',
+                `Assigned ${selectedUsers.length} user(s) across ${selectedWorkspaces.length} workspace(s) (${res.count} links).`
+            );
             await onRefreshProjects();
         } catch (err) {
             notify('error', err.message);
@@ -86,7 +118,7 @@ export default function ProjectsArgillaTab({
                 body: {
                     project_id: Number(projectId),
                     dataset_name: syncForm.dataset_name.trim(),
-                    workspace: syncForm.workspace.trim() || 'assam_intent_p3',
+                    workspace: syncForm.workspace,
                 },
             });
             notify('success', `Synced ${res.synced_count} records from '${res.dataset_name}'.`);
@@ -98,6 +130,7 @@ export default function ProjectsArgillaTab({
 
     return (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5">
+            {/* Left: Project Selector & Creation */}
             <form
                 onSubmit={handleCreateProject}
                 className="lg:col-span-5 bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3"
@@ -190,15 +223,16 @@ export default function ProjectsArgillaTab({
                 </div>
             </form>
 
+            {/* Right: Multiselect Workspaces & Dataset Sync */}
             <div className="lg:col-span-7 space-y-4 sm:space-y-5">
                 <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-4">
                     <h2 className="text-base font-medium text-white">
-                        Argilla Workspaces &amp; User Assignment
+                        Argilla Workspaces &amp; Bulk User Assignment
                     </h2>
 
                     <form onSubmit={handleCreateWorkspace} className="flex flex-col sm:flex-row gap-2">
                         <input
-                            placeholder="New workspace (e.g. assam_intent_p4)"
+                            placeholder="New workspace slug (e.g. assam_regional_language)"
                             value={newWorkspaceName}
                             onChange={(e) => setNewWorkspaceName(e.target.value)}
                             className="flex-1 bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
@@ -211,46 +245,31 @@ export default function ProjectsArgillaTab({
                         </button>
                     </form>
 
-                    <form onSubmit={handleAssignWorkspace} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                        <input
-                            required
-                            placeholder="Argilla username (e.g. annotator_2)"
-                            value={assignForm.username}
-                            onChange={(e) => setAssignForm({ ...assignForm, username: e.target.value })}
-                            className="sm:col-span-6 bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
-                        />
-                        <select
-                            value={assignForm.workspace_name}
-                            onChange={(e) => setAssignForm({ ...assignForm, workspace_name: e.target.value })}
-                            className="sm:col-span-4 bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
-                        >
-                            {(workspacesData.workspaces.length
-                                ? workspacesData.workspaces
-                                : ['default', 'assam_intent_p3']
-                            ).map((ws) => (
-                                <option key={ws} value={ws}>
-                                    {ws}
-                                </option>
-                            ))}
-                        </select>
+                    <form onSubmit={handleBulkAssignWorkspaces} className="space-y-3 pt-1">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <MultiSelectDropdown
+                                label="Annotators (Multiselect)"
+                                placeholder="Select annotators..."
+                                options={userOptions}
+                                selected={selectedUsers}
+                                onChange={setSelectedUsers}
+                            />
+                            <MultiSelectDropdown
+                                label="Workspaces (Multiselect)"
+                                placeholder="Select workspaces..."
+                                options={workspaceOptions}
+                                selected={selectedWorkspaces}
+                                onChange={setSelectedWorkspaces}
+                            />
+                        </div>
+
                         <button
                             type="submit"
-                            className="sm:col-span-2 bg-[#2563eb] hover:bg-blue-500 text-white font-semibold px-4 py-2.5 rounded-xl text-xs cursor-pointer"
+                            className="w-full sm:w-auto bg-[#2563eb] hover:bg-blue-500 text-white font-semibold px-5 py-2.5 rounded-xl text-xs cursor-pointer transition"
                         >
-                            Assign
+                            Assign Selected ({selectedUsers.length} × {selectedWorkspaces.length})
                         </button>
                     </form>
-
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                        {workspacesData.users.map((u) => (
-                            <span
-                                key={u.id}
-                                className="bg-[#1e212e] rounded-full px-3 py-1 text-[11px] text-[#c5c9d6]"
-                            >
-                                {u.username}
-                            </span>
-                        ))}
-                    </div>
                 </div>
 
                 <form
@@ -268,12 +287,17 @@ export default function ProjectsArgillaTab({
                             onChange={(e) => setSyncForm({ ...syncForm, dataset_name: e.target.value })}
                             className="sm:col-span-6 bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
                         />
-                        <input
-                            placeholder="Workspace"
+                        <select
                             value={syncForm.workspace}
                             onChange={(e) => setSyncForm({ ...syncForm, workspace: e.target.value })}
                             className="sm:col-span-4 bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
-                        />
+                        >
+                            {workspaceList.map((ws) => (
+                                <option key={ws} value={ws}>
+                                    {ws}
+                                </option>
+                            ))}
+                        </select>
                         <button
                             type="submit"
                             className="sm:col-span-2 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-4 py-2.5 rounded-xl text-xs cursor-pointer"

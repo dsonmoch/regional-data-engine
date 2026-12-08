@@ -1,4 +1,4 @@
-import { KeyRound, RefreshCw, Sparkles } from 'lucide-react';
+import { LogOut, RefreshCw, Shield, Sparkles } from 'lucide-react';
 
 export const NAV_ITEMS = [
     { id: 'overview', label: 'Overview' },
@@ -8,21 +8,28 @@ export const NAV_ITEMS = [
     { id: 'ops', label: 'Operations' },
 ];
 
+function statusDotClass(status) {
+    if (status === 'online') return 'bg-[#8be34a] shadow-[0_0_8px_rgba(139,227,74,0.7)]';
+    if (status === 'degraded') return 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.6)]';
+    if (status === 'offline') return 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.7)]';
+    return 'bg-slate-400 animate-pulse';
+}
+
 export default function HeaderBar({
+    currentUser,
+    onLogout,
     activeTab,
     setActiveTab,
     projectId,
     setProjectId,
-    baseUrl,
-    setBaseUrl,
-    adminKey,
-    setAdminKey,
-    onSaveAuth,
+    serverStatus,
     onRefresh,
     loading,
     statusBanner,
     onDismissBanner,
 }) {
+    const isOwner = currentUser?.role === 'owner';
+
     return (
         <>
             <header className="w-full max-w-[1380px] mx-auto px-4 sm:px-6 pt-4 sm:pt-5 pb-2 flex flex-col lg:flex-row lg:items-center justify-between gap-3 sm:gap-4">
@@ -36,7 +43,6 @@ export default function HeaderBar({
                         </span>
                     </div>
 
-                    {/* Mobile quick controls */}
                     <div className="flex items-center gap-2 lg:hidden">
                         <div className="flex items-center gap-1.5 bg-[#161821] border border-white/[0.06] rounded-full px-3 py-1.5">
                             <span className="text-[11px] text-[#8e92a4]">PID</span>
@@ -58,13 +64,17 @@ export default function HeaderBar({
                             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-blue-400' : ''}`} />
                         </button>
 
-                        <div className="w-9 h-9 rounded-full bg-gradient-to-br from-amber-400 to-orange-600 flex items-center justify-center text-xs font-bold text-slate-950 shrink-0">
-                            DM
-                        </div>
+                        <button
+                            type="button"
+                            onClick={onLogout}
+                            title="Sign Out"
+                            className="w-9 h-9 rounded-full bg-[#161821] hover:bg-rose-500/20 border border-white/[0.06] flex items-center justify-center text-rose-300 cursor-pointer transition shrink-0"
+                        >
+                            <LogOut className="w-4 h-4" />
+                        </button>
                     </div>
                 </div>
 
-                {/* Scrollable Pill Navigation */}
                 <nav className="flex items-center gap-1 bg-[#161821] border border-white/[0.06] rounded-full p-1 overflow-x-auto max-w-full">
                     {NAV_ITEMS.map((item) => {
                         const active = activeTab === item.id;
@@ -84,7 +94,6 @@ export default function HeaderBar({
                     })}
                 </nav>
 
-                {/* Desktop right controls */}
                 <div className="hidden lg:flex items-center gap-2">
                     <div className="flex items-center gap-2 bg-[#161821] border border-white/[0.06] rounded-full px-3.5 py-1.5">
                         <span className="text-[11px] text-[#8e92a4]">Project</span>
@@ -106,43 +115,50 @@ export default function HeaderBar({
                         <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin text-blue-400' : ''}`} />
                     </button>
 
-                    <div className="w-9 h-9 rounded-full bg-gradient-to-br from-amber-400 to-orange-600 flex items-center justify-center text-xs font-bold text-slate-950">
-                        DM
-                    </div>
+                    <button
+                        type="button"
+                        onClick={onLogout}
+                        title="Sign Out"
+                        className="px-3 py-1.5 rounded-full bg-[#161821] hover:bg-rose-500/20 border border-white/[0.06] flex items-center gap-1.5 text-xs text-rose-300 cursor-pointer transition"
+                    >
+                        <LogOut className="w-3.5 h-3.5" />
+                        <span>Sign out</span>
+                    </button>
                 </div>
             </header>
 
-            {/* API Target & Admin Key Bar */}
+            {/* Session Role + Live Server Status + Notification Bar */}
             <div className="w-full max-w-[1380px] mx-auto px-4 sm:px-6 mt-2">
-                <form
-                    onSubmit={onSaveAuth}
-                    className="bg-[#161821]/85 border border-white/[0.06] rounded-2xl p-3 sm:px-4 sm:py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-2.5 text-xs"
-                >
-                    <div className="grid grid-cols-1 sm:grid-cols-12 md:flex md:flex-wrap items-center gap-2 w-full md:w-auto">
-                        <span className="text-[#8e92a4] font-medium sm:col-span-12 md:w-auto">API Target</span>
-                        <input
-                            type="text"
-                            value={baseUrl}
-                            onChange={(e) => setBaseUrl(e.target.value)}
-                            placeholder="http://127.0.0.1:8000"
-                            className="sm:col-span-5 md:w-52 bg-[#0e1016] border border-white/[0.08] rounded-xl px-3 py-2 sm:py-1.5 text-xs text-white focus:outline-none focus:border-blue-500"
-                        />
-                        <div className="relative flex items-center sm:col-span-5 md:w-48">
-                            <KeyRound className="w-3.5 h-3.5 text-[#8e92a4] left-2.5 absolute" />
-                            <input
-                                type="password"
-                                value={adminKey}
-                                onChange={(e) => setAdminKey(e.target.value)}
-                                placeholder="X-Admin-Key"
-                                className="w-full bg-[#0e1016] border border-white/[0.08] rounded-xl pl-8 pr-3 py-2 sm:py-1.5 text-xs text-white focus:outline-none focus:border-blue-500"
-                            />
-                        </div>
-                        <button
-                            type="submit"
-                            className="sm:col-span-2 md:w-auto bg-[#252836] hover:bg-[#313547] text-white font-medium px-3.5 py-2 sm:py-1.5 rounded-xl cursor-pointer transition text-center"
+                <div className="bg-[#161821]/85 border border-white/[0.06] rounded-2xl p-3 sm:px-4 sm:py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-2.5 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                        <span
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold uppercase ${isOwner
+                                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                : 'bg-blue-500/15 text-blue-300 border border-blue-500/30'
+                                }`}
                         >
-                            Connect
-                        </button>
+                            <Shield className="w-3 h-3" />
+                            {currentUser?.role}
+                        </span>
+                        <span className="text-[#c5c9d6] font-medium">
+                            {currentUser?.full_name} (@{currentUser?.username})
+                        </span>
+
+                        <div className="flex flex-wrap items-center gap-1.5 ml-1">
+                            {(serverStatus?.services || []).map((svc) => (
+                                <div
+                                    key={svc.id}
+                                    title={svc.detail || svc.status}
+                                    className="flex items-center gap-1.5 bg-[#0e1016] border border-white/[0.07] rounded-full px-2.5 py-1 text-[11px]"
+                                >
+                                    <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotClass(svc.status)}`} />
+                                    <span className="text-[#d6d9e4] font-medium">{svc.name.split(' ')[0]}</span>
+                                    {svc.latency_ms !== null && svc.latency_ms !== undefined && (
+                                        <span className="text-[10px] font-mono text-[#8e92a4]">{svc.latency_ms}ms</span>
+                                    )}
+                                </div>
+                            ))}
+                        </div>
                     </div>
 
                     {statusBanner && (
@@ -162,7 +178,7 @@ export default function HeaderBar({
                             </button>
                         </div>
                     )}
-                </form>
+                </div>
             </div>
         </>
     );

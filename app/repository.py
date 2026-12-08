@@ -1,8 +1,84 @@
+import hashlib
+import hmac
 import json
+import os
+import secrets
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+ALL_PERMISSIONS = [
+    "settle_payouts",
+    "manage_projects",
+    "manage_annotators",
+    "adjudicate_qa",
+    "export_and_backup",
+    "manage_users",
+]
+
+DEFAULT_ADMIN_PERMISSIONS = {
+    "settle_payouts": False,
+    "manage_projects": True,
+    "manage_annotators": True,
+    "adjudicate_qa": True,
+    "export_and_backup": False,
+    "manage_users": False,
+}
+
+OWNER_PERMISSIONS = {perm: True for perm in ALL_PERMISSIONS}
+
+
+def _hash_password_raw(password: str, salt: str | None = None) -> str:
+    salt_hex = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        bytes.fromhex(salt_hex),
+        120_000,
+    )
+    return f"{salt_hex}${dk.hex()}"
+
+
+def _verify_password_raw(password: str, stored_hash: str) -> bool:
+    try:
+        salt_hex, expected_hex = stored_hash.split("$", 1)
+    except ValueError:
+        return False
+    candidate = _hash_password_raw(password, salt=salt_hex).split("$", 1)[1]
+    return hmac.compare_digest(candidate, expected_hex)
+
+
+def hash_password(password: str, salt: str | None = None) -> str:
+    return _hash_password_raw(password, salt=salt)
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    return _verify_password_raw(password, stored_hash)
+
+
+def normalize_permissions(
+    role: str, raw_perms: dict[str, Any] | str | None
+) -> dict[str, bool]:
+    if role == "owner":
+        return dict(OWNER_PERMISSIONS)
+
+    parsed: dict[str, Any] = {}
+    if isinstance(raw_perms, str) and raw_perms.strip():
+        try:
+            parsed = json.loads(raw_perms)
+        except json.JSONDecodeError:
+            parsed = {}
+    elif isinstance(raw_perms, dict):
+        parsed = raw_perms
+
+    merged = dict(DEFAULT_ADMIN_PERMISSIONS)
+    for perm in ALL_PERMISSIONS:
+        if perm == "manage_users":
+            merged[perm] = False
+        elif perm in parsed:
+            merged[perm] = bool(parsed[perm])
+    return merged
 
 
 class AnnotationRepository:
@@ -10,9 +86,18 @@ class AnnotationRepository:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
+        self.ensure_bootstrap_owner()
+
+    @staticmethod
+    def hash_password(password: str, salt: str | None = None) -> str:
+        return _hash_password_raw(password, salt=salt)
+
+    @staticmethod
+    def verify_password(password: str, stored_hash: str) -> bool:
+        return _verify_password_raw(password, stored_hash)
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
@@ -47,6 +132,7 @@ class AnnotationRepository:
                     active INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     nda_signed INTEGER NOT NULL DEFAULT 0,
+                    kyc_verified INTEGER NOT NULL DEFAULT 0,
                     verified_at TEXT
                 );
 
@@ -69,18 +155,50 @@ class AnnotationRepository:
                     created_at TEXT NOT NULL
                 );
 
-                CREATE TABLE IF NOT EXISTS audit_logs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    event_type TEXT NOT NULL,
-                    actor TEXT NOT NULL,
-                    details_json TEXT NOT NULL,
+                CREATE TABLE IF NOT EXISTS panel_users (
+                    username TEXT PRIMARY KEY,
+                    full_name TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK (role IN ('owner', 'admin')),
+                    password_hash TEXT NOT NULL,
+                    permissions_json TEXT NOT NULL DEFAULT '{}',
+                    active INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_tasks_annotator
                 ON completed_tasks (project_id, annotator_email);
+
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                details_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+                );
                 """
             )
+
+            annotator_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(annotators);").fetchall()
+            }
+            if annotator_cols and "argilla_user_id" not in annotator_cols:
+                conn.execute("DROP TABLE annotators;")
+                conn.execute(
+                    """
+                    CREATE TABLE annotators (
+                        argilla_user_id TEXT PRIMARY KEY,
+                        username TEXT NOT NULL UNIQUE,
+                        full_name TEXT NOT NULL,
+                        upi_id TEXT NOT NULL,
+                        active INTEGER NOT NULL DEFAULT 1,
+                        created_at TEXT NOT NULL,
+                        nda_signed INTEGER NOT NULL DEFAULT 0,
+                        kyc_verified INTEGER NOT NULL DEFAULT 0,
+                        verified_at TEXT
+                    );
+                    """
+                )
 
             annotator_cols = {
                 row["name"]
@@ -89,6 +207,10 @@ class AnnotationRepository:
             if "nda_signed" not in annotator_cols:
                 conn.execute(
                     "ALTER TABLE annotators ADD COLUMN nda_signed INTEGER NOT NULL DEFAULT 0;"
+                )
+            if "kyc_verified" not in annotator_cols:
+                conn.execute(
+                    "ALTER TABLE annotators ADD COLUMN kyc_verified INTEGER NOT NULL DEFAULT 0;"
                 )
             if "verified_at" not in annotator_cols:
                 conn.execute("ALTER TABLE annotators ADD COLUMN verified_at TEXT;")
@@ -106,6 +228,15 @@ class AnnotationRepository:
                     "ALTER TABLE completed_tasks ADD COLUMN payout_batch_id INTEGER;"
                 )
 
+            panel_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(panel_users);").fetchall()
+            }
+            if "permissions_json" not in panel_cols:
+                conn.execute(
+                    "ALTER TABLE panel_users ADD COLUMN permissions_json TEXT NOT NULL DEFAULT '{}';"
+                )
+
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_tasks_payout_status
@@ -113,58 +244,125 @@ class AnnotationRepository:
                 """
             )
 
-    def _annotation_columns(self, conn: sqlite3.Connection) -> tuple[set[str], str, str]:
-        cols = {
-            r["name"]
-            for r in conn.execute("PRAGMA table_info(annotations)").fetchall()
+    def _serialize_panel_user(
+        self, row: dict[str, Any], include_password: bool = False
+    ) -> dict[str, Any]:
+        out = {
+            "username": row["username"],
+            "full_name": row["full_name"],
+            "role": row["role"],
+            "active": bool(row["active"]),
+            "permissions": normalize_permissions(row["role"], row.get("permissions_json")),
+            "created_at": row["created_at"],
         }
-        user_col = "argilla_user_id" if "argilla_user_id" in cols else "annotator_email"
-        label_col = "primary_label" if "primary_label" in cols else "human_label"
-        return cols, user_col, label_col
+        if include_password and "password_hash" in row:
+            out["password_hash"] = row["password_hash"]
+        return out
 
-    def log_audit(
-        self,
-        *,
-        event_type: str,
-        actor: str = "admin",
-        details: dict[str, Any] | None = None,
-    ) -> None:
-        created_at = datetime.now(timezone.utc).isoformat()
+    def ensure_bootstrap_owner(self) -> None:
         with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO audit_logs (event_type, actor, details_json, created_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                (
-                    event_type,
-                    actor,
-                    json.dumps(details or {}, ensure_ascii=False),
-                    created_at,
-                ),
-            )
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM panel_users").fetchone()
+            if row and row["cnt"] == 0:
+                owner_user = os.getenv("OWNER_USERNAME", "davidson").strip()
+                owner_pass = os.getenv("OWNER_PASSWORD", "ChangeMe123!").strip()
+                owner_name = os.getenv("OWNER_FULL_NAME", "Davidson Mochahari").strip()
+                conn.execute(
+                    """
+                    INSERT INTO panel_users (
+                        username, full_name, role, password_hash, permissions_json, active, created_at
+                    )
+                    VALUES (?, ?, 'owner', ?, ?, 1, ?)
+                    """,
+                    (
+                        owner_user,
+                        owner_name,
+                        self.hash_password(owner_pass),
+                        json.dumps(OWNER_PERMISSIONS),
+                        datetime.now(timezone.utc).isoformat(),
+                    ),
+                )
 
-    def list_audit_logs(self, limit: int = 25) -> list[dict[str, Any]]:
-        safe_limit = max(1, min(int(limit), 200))
+    def get_panel_user(self, username: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT username, full_name, role, password_hash, permissions_json, active, created_at
+                FROM panel_users
+                WHERE username = ?
+                """,
+                (username.strip(),),
+            ).fetchone()
+            return self._serialize_panel_user(dict(row), include_password=True) if row else None
+
+    def list_panel_users(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, event_type, actor, details_json, created_at
-                FROM audit_logs
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (safe_limit,),
+                SELECT username, full_name, role, permissions_json, active, created_at
+                FROM panel_users
+                ORDER BY role DESC, username ASC
+                """
             ).fetchall()
-            result: list[dict[str, Any]] = []
-            for row in rows:
-                item = dict(row)
-                try:
-                    item["details"] = json.loads(item.pop("details_json"))
-                except Exception:
-                    item["details"] = {}
-                result.append(item)
-            return result
+            return [self._serialize_panel_user(dict(r), include_password=False) for r in rows]
+
+    def create_panel_user(
+        self,
+        username: str,
+        full_name: str,
+        role: str,
+        password: str,
+        permissions: dict[str, bool] | None = None,
+    ) -> dict[str, Any]:
+        if role not in ("owner", "admin"):
+            raise ValueError("Role must be 'owner' or 'admin'")
+        now = datetime.now(timezone.utc).isoformat()
+        perms = normalize_permissions(role, permissions)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO panel_users (
+                    username, full_name, role, password_hash, permissions_json, active, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    username.strip(),
+                    full_name.strip(),
+                    role,
+                    self.hash_password(password),
+                    json.dumps(perms),
+                    now,
+                ),
+            )
+        return {
+            "username": username.strip(),
+            "full_name": full_name.strip(),
+            "role": role,
+            "active": True,
+            "permissions": perms,
+            "created_at": now,
+        }
+
+    def update_panel_user_permissions(
+        self, username: str, permissions: dict[str, bool]
+    ) -> dict[str, Any] | None:
+        existing = self.get_panel_user(username)
+        if not existing:
+            return None
+        perms = normalize_permissions(existing["role"], permissions)
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE panel_users SET permissions_json = ? WHERE username = ?",
+                (json.dumps(perms), username.strip()),
+            )
+        return self.get_panel_user(username)
+
+    def set_panel_user_active(self, username: str, active: bool) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE panel_users SET active = ? WHERE username = ?",
+                (1 if active else 0, username.strip()),
+            )
 
     def upsert_annotator(
         self,
@@ -177,32 +375,24 @@ class AnnotationRepository:
         nda_signed: bool = False,
         kyc_verified: bool = False,
     ) -> dict[str, Any]:
-        now = datetime.now(timezone.utc).isoformat()
-        nda_int = 1 if nda_signed else 0
+        created_at = datetime.now(timezone.utc).isoformat()
+        verified_at = created_at if (nda_signed and kyc_verified) else None
         with self._connect() as conn:
-            existing = conn.execute(
-                "SELECT verified_at FROM annotators WHERE argilla_user_id = ?",
-                (argilla_user_id,),
-            ).fetchone()
-            if kyc_verified:
-                verified_at = existing["verified_at"] if existing and existing["verified_at"] else now
-            else:
-                verified_at = None
-
             conn.execute(
                 """
                 INSERT INTO annotators (
                     argilla_user_id, username, full_name, upi_id,
-                    active, created_at, nda_signed, verified_at
+                    active, created_at, nda_signed, kyc_verified, verified_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(argilla_user_id) DO UPDATE SET
                     username = excluded.username,
                     full_name = excluded.full_name,
                     upi_id = excluded.upi_id,
                     active = excluded.active,
                     nda_signed = excluded.nda_signed,
-                    verified_at = excluded.verified_at
+                    kyc_verified = excluded.kyc_verified,
+                    verified_at = COALESCE(excluded.verified_at, annotators.verified_at)
                 """,
                 (
                     argilla_user_id,
@@ -210,8 +400,9 @@ class AnnotationRepository:
                     full_name,
                     upi_id,
                     int(active),
-                    now,
-                    nda_int,
+                    created_at,
+                    int(nda_signed),
+                    int(kyc_verified),
                     verified_at,
                 ),
             )
@@ -220,10 +411,9 @@ class AnnotationRepository:
             "username": username,
             "full_name": full_name,
             "upi_id": upi_id,
-            "active": active,
+            "active": bool(active),
             "nda_signed": bool(nda_signed),
-            "kyc_verified": bool(verified_at),
-            "verified_at": verified_at,
+            "kyc_verified": bool(kyc_verified),
         }
 
     def list_annotators(self) -> list[dict[str, Any]]:
@@ -232,17 +422,20 @@ class AnnotationRepository:
                 """
                 SELECT
                     argilla_user_id, username, full_name, upi_id,
-                    active, nda_signed, verified_at, created_at
+                    active, nda_signed, kyc_verified, verified_at, created_at
                 FROM annotators
                 ORDER BY created_at DESC
                 """
             ).fetchall()
-            out: list[dict[str, Any]] = []
-            for row in rows:
-                d = dict(row)
-                d["kyc_verified"] = bool(d.get("verified_at"))
-                out.append(d)
-            return out
+            return [
+                {
+                    **dict(row),
+                    "active": bool(row["active"]),
+                    "nda_signed": bool(row["nda_signed"]),
+                    "kyc_verified": bool(row["kyc_verified"]),
+                }
+                for row in rows
+            ]
 
     def upsert_annotation(
         self,
@@ -299,85 +492,6 @@ class AnnotationRepository:
                 ),
             )
 
-            has_annotations_table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='annotations'"
-            ).fetchone()
-            if has_annotations_table:
-                ann_cols, user_col, label_col = self._annotation_columns(conn)
-                has_task_fk = False
-                if "task_id" in ann_cols:
-                    fk_rows = conn.execute("PRAGMA foreign_key_list(annotations)").fetchall()
-                    has_task_fk = any(
-                        fk["from"] == "task_id" and fk["table"] == "tasks"
-                        for fk in fk_rows
-                    )
-
-                task_exists = True
-                if has_task_fk:
-                    task_exists = (
-                        conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone()
-                        is not None
-                    )
-
-                if task_exists and {"task_id", "project_id", user_col, label_col}.issubset(ann_cols):
-                    conn.execute(
-                        f"CREATE UNIQUE INDEX IF NOT EXISTS idx_annotations_task_user ON annotations(task_id, {user_col})"
-                    )
-
-                    insert_cols = [
-                        "task_id",
-                        "project_id",
-                        user_col,
-                        label_col,
-                        "qa_passed",
-                        "payout_inr",
-                        "submitted_at",
-                    ]
-                    insert_vals: list[Any] = [
-                        task_id,
-                        project_id,
-                        annotator_email,
-                        human_label,
-                        int(qa_passed),
-                        payout_inr,
-                        submitted_at,
-                    ]
-                    update_assignments = [
-                        f"{label_col} = excluded.{label_col}",
-                        "qa_passed = excluded.qa_passed",
-                        "payout_inr = excluded.payout_inr",
-                        "submitted_at = excluded.submitted_at",
-                    ]
-
-                    if "clean_text" in ann_cols:
-                        insert_cols.append("clean_text")
-                        insert_vals.append(clean_text or "")
-                        update_assignments.append("clean_text = excluded.clean_text")
-
-                    if "response_json" in ann_cols:
-                        insert_cols.append("response_json")
-                        insert_vals.append(
-                            json.dumps(
-                                {"label": human_label, "text": clean_text or ""},
-                                ensure_ascii=False,
-                            )
-                        )
-                        update_assignments.append("response_json = excluded.response_json")
-
-                    placeholders = ", ".join("?" for _ in insert_cols)
-                    col_sql = ", ".join(insert_cols)
-                    update_sql = ", ".join(update_assignments)
-
-                    conn.execute(
-                        f"""
-                        INSERT INTO annotations ({col_sql})
-                        VALUES ({placeholders})
-                        ON CONFLICT(task_id, {user_col}) DO UPDATE SET
-                            {update_sql}
-                        """,
-                        insert_vals,
-                    )
-
         return {
             "project_id": project_id,
             "task_id": task_id,
@@ -388,126 +502,6 @@ class AnnotationRepository:
             "payout_inr": payout_inr,
         }
 
-    def list_adjudication_tasks(self, project_id: int) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            has_tasks = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'"
-            ).fetchone()
-            if not has_tasks:
-                return []
-
-            _, user_col, label_col = self._annotation_columns(conn)
-            task_rows = conn.execute(
-                """
-                SELECT id, external_id, redacted_text, is_golden, golden_label,
-                       required_annotations, consensus_status, consensus_label
-                FROM tasks
-                WHERE project_id = ? AND consensus_status = 'needs_adjudication'
-                ORDER BY id ASC
-                """,
-                (project_id,),
-            ).fetchall()
-
-            results: list[dict[str, Any]] = []
-            for t in task_rows:
-                anns = conn.execute(
-                    f"""
-                    SELECT {user_col} AS argilla_user_id,
-                           {label_col} AS primary_label,
-                           qa_passed,
-                           submitted_at
-                    FROM annotations
-                    WHERE task_id = ?
-                    ORDER BY id ASC
-                    """,
-                    (t["id"],),
-                ).fetchall()
-                results.append(
-                    {
-                        **dict(t),
-                        "annotations": [dict(a) for a in anns],
-                    }
-                )
-            return results
-
-    def adjudicate_task(
-        self,
-        *,
-        project_id: int,
-        task_id: int,
-        final_label: str,
-        rate_inr: float = 4.5,
-    ) -> dict[str, Any]:
-        now = datetime.now(timezone.utc).isoformat()
-        with self._connect() as conn:
-            t = conn.execute(
-                "SELECT id, redacted_text, is_golden, golden_label FROM tasks WHERE id = ? AND project_id = ?",
-                (task_id, project_id),
-            ).fetchone()
-            if not t:
-                raise ValueError(f"Task {task_id} not found in project {project_id}")
-
-            _, user_col, label_col = self._annotation_columns(conn)
-            conn.execute(
-                """
-                UPDATE tasks
-                SET consensus_label = ?, consensus_status = 'adjudicated'
-                WHERE id = ? AND project_id = ?
-                """,
-                (final_label, task_id, project_id),
-            )
-
-            matching_anns = conn.execute(
-                f"""
-                SELECT {user_col} AS argilla_user_id, submitted_at
-                FROM annotations
-                WHERE task_id = ? AND {label_col} = ?
-                ORDER BY id ASC
-                """,
-                (task_id, final_label),
-            ).fetchall()
-
-            is_golden = bool(t["is_golden"])
-            expected_label = t["golden_label"]
-            qa_passed = (not is_golden) or (final_label == expected_label)
-            payout_inr = round(rate_inr, 2) if qa_passed else 0.0
-
-            for ann in matching_anns:
-                conn.execute(
-                    """
-                    INSERT INTO completed_tasks (
-                        project_id, task_id, annotator_email, clean_text,
-                        human_label, is_golden, expected_label, qa_passed,
-                        payout_inr, payout_status, submitted_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unpaid', ?)
-                    ON CONFLICT(project_id, task_id) DO UPDATE SET
-                        human_label = excluded.human_label,
-                        qa_passed = excluded.qa_passed,
-                        payout_inr = excluded.payout_inr
-                    """,
-                    (
-                        project_id,
-                        task_id,
-                        ann["argilla_user_id"],
-                        t["redacted_text"] or "",
-                        final_label,
-                        int(is_golden),
-                        expected_label,
-                        int(qa_passed),
-                        payout_inr,
-                        ann["submitted_at"] or now,
-                    ),
-                )
-
-        return {
-            "status": "adjudicated",
-            "project_id": project_id,
-            "task_id": task_id,
-            "final_label": final_label,
-            "promoted_annotators": [a["argilla_user_id"] for a in matching_anns],
-        }
-
     def get_annotator_stats(self, project_id: int | None = None) -> list[dict[str, Any]]:
         query = """
             SELECT
@@ -516,8 +510,6 @@ class AnnotationRepository:
                 u.username,
                 u.full_name,
                 u.upi_id,
-                COALESCE(u.nda_signed, 0) AS nda_signed,
-                CASE WHEN u.verified_at IS NOT NULL THEN 1 ELSE 0 END AS kyc_verified,
                 COUNT(*) AS total_submitted,
                 SUM(t.qa_passed) AS approved_tasks,
                 SUM(t.is_golden) AS golden_tasks_seen,
@@ -547,7 +539,7 @@ class AnnotationRepository:
         query += """
             GROUP BY
                 t.project_id, t.annotator_email,
-                u.username, u.full_name, u.upi_id, u.nda_signed, u.verified_at
+                u.username, u.full_name, u.upi_id
             ORDER BY total_payout_inr DESC
         """
 
@@ -563,8 +555,6 @@ class AnnotationRepository:
                 COALESCE(u.username, 'unregistered') AS username,
                 COALESCE(u.full_name, 'Unregistered Annotator') AS full_name,
                 COALESCE(u.upi_id, 'MISSING_UPI') AS upi_id,
-                COALESCE(u.nda_signed, 0) AS nda_signed,
-                CASE WHEN u.verified_at IS NOT NULL THEN 1 ELSE 0 END AS kyc_verified,
                 COUNT(*) AS payable_tasks,
                 ROUND(SUM(t.payout_inr), 2) AS unpaid_amount_inr
             FROM completed_tasks t
@@ -580,7 +570,7 @@ class AnnotationRepository:
         query += """
             GROUP BY
                 t.project_id, t.annotator_email,
-                u.username, u.full_name, u.upi_id, u.nda_signed, u.verified_at
+                u.username, u.full_name, u.upi_id
             ORDER BY unpaid_amount_inr DESC
         """
 
@@ -594,7 +584,6 @@ class AnnotationRepository:
         project_id: int,
         argilla_user_id: str,
         payment_ref: str,
-        tds_rate_pct: float = 0.0,
         min_golden_accuracy_pct: float = 85.0,
     ) -> dict[str, Any]:
         paid_at = datetime.now(timezone.utc).isoformat()
@@ -602,35 +591,6 @@ class AnnotationRepository:
         conn.isolation_level = None
         try:
             conn.execute("BEGIN IMMEDIATE")
-
-            ann = conn.execute(
-                """
-                SELECT active, nda_signed, verified_at, upi_id
-                FROM annotators
-                WHERE argilla_user_id = ?
-                """,
-                (argilla_user_id,),
-            ).fetchone()
-
-            if not ann:
-                conn.execute("COMMIT")
-                return {
-                    "status": "annotator_not_registered",
-                    "project_id": project_id,
-                    "argilla_user_id": argilla_user_id,
-                }
-
-            if not ann["active"] or not ann["nda_signed"] or not ann["verified_at"]:
-                conn.execute("COMMIT")
-                return {
-                    "status": "compliance_gate_failed",
-                    "project_id": project_id,
-                    "argilla_user_id": argilla_user_id,
-                    "active": bool(ann["active"]),
-                    "nda_signed": bool(ann["nda_signed"]),
-                    "kyc_verified": bool(ann["verified_at"]),
-                }
-
             summary = conn.execute(
                 """
                 SELECT
@@ -683,31 +643,14 @@ class AnnotationRepository:
                     "min_golden_accuracy_pct": min_golden_accuracy_pct,
                 }
 
-            safe_tds_pct = max(0.0, min(float(tds_rate_pct), 100.0))
-            tds_amount_inr = round(amount_inr * (safe_tds_pct / 100.0), 2)
-            net_amount_inr = round(amount_inr - tds_amount_inr, 2)
-
             cur = conn.execute(
                 """
                 INSERT INTO payout_batches (
-                    project_id, argilla_user_id, task_count, amount_inr,
-                    gross_amount_inr, tds_rate_pct, tds_amount_inr, net_amount_inr,
-                    payment_ref, paid_at
+                    project_id, argilla_user_id, task_count, amount_inr, payment_ref, paid_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (
-                    project_id,
-                    argilla_user_id,
-                    task_count,
-                    net_amount_inr,
-                    amount_inr,
-                    safe_tds_pct,
-                    tds_amount_inr,
-                    net_amount_inr,
-                    payment_ref,
-                    paid_at,
-                ),
+                (project_id, argilla_user_id, task_count, amount_inr, payment_ref, paid_at),
             )
             batch_id = int(cur.lastrowid)
 
@@ -736,11 +679,7 @@ class AnnotationRepository:
             "project_id": project_id,
             "argilla_user_id": argilla_user_id,
             "task_count": task_count,
-            "gross_amount_inr": amount_inr,
-            "tds_rate_pct": safe_tds_pct,
-            "tds_amount_inr": tds_amount_inr,
-            "net_amount_inr": net_amount_inr,
-            "amount_inr": net_amount_inr,
+            "amount_inr": amount_inr,
             "payment_ref": payment_ref,
             "paid_at": paid_at,
         }
@@ -776,10 +715,6 @@ class AnnotationRepository:
                 u.full_name,
                 u.upi_id,
                 b.task_count,
-                COALESCE(b.gross_amount_inr, b.amount_inr) AS gross_amount_inr,
-                COALESCE(b.tds_rate_pct, 0.0) AS tds_rate_pct,
-                COALESCE(b.tds_amount_inr, 0.0) AS tds_amount_inr,
-                COALESCE(b.net_amount_inr, b.amount_inr) AS net_amount_inr,
                 b.amount_inr,
                 b.payment_ref,
                 b.paid_at
@@ -812,5 +747,42 @@ class AnnotationRepository:
                 ORDER BY task_id ASC
                 """,
                 (project_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def log_audit(
+        self,
+        *,
+        event_type: str,
+        actor: str,
+        details: dict[str, Any] | str | None = None,
+    ) -> int:
+        created_at = datetime.now(timezone.utc).isoformat()
+        if isinstance(details, str):
+            details_json = details
+        else:
+            details_json = json.dumps(details or {})
+
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO audit_logs (event_type, actor, details_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (event_type, actor, details_json, created_at),
+            )
+            return int(cur.lastrowid)
+
+    def list_audit_logs(self, limit: int = 35) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, event_type, actor, details_json AS details, created_at
+                FROM audit_logs
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
             ).fetchall()
             return [dict(row) for row in rows]

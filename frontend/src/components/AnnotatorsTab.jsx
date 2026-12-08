@@ -4,11 +4,14 @@ import { apiRequest } from '../api/client';
 
 export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify }) {
     const [searchQuery, setSearchQuery] = useState('');
+    const [provisionInArgilla, setProvisionInArgilla] = useState(true);
     const [annForm, setAnnForm] = useState({
         argilla_user_id: '',
         username: '',
+        password: '',
         full_name: '',
         upi_id: '',
+        workspace_name: 'assam_intent_p3',
         active: true,
         nda_signed: true,
         kyc_verified: true,
@@ -38,16 +41,47 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
     const handleSaveNewAnnotator = async (e) => {
         e.preventDefault();
         try {
-            const res = await apiRequest('/annotators', {
-                method: 'POST',
-                body: annForm,
-            });
-            notify('success', `Saved annotator ${res.annotator?.username || annForm.username}.`);
+            if (provisionInArgilla) {
+                const res = await apiRequest('/argilla/users', {
+                    method: 'POST',
+                    body: {
+                        username: annForm.username.trim(),
+                        password: annForm.password,
+                        full_name: annForm.full_name.trim(),
+                        upi_id: annForm.upi_id.trim(),
+                        workspace_name: annForm.workspace_name.trim() || null,
+                        active: annForm.active,
+                        nda_signed: annForm.nda_signed,
+                        kyc_verified: annForm.kyc_verified,
+                    },
+                });
+                notify(
+                    'success',
+                    `${res.created_in_argilla ? 'Created in Argilla & registered' : 'Linked existing Argilla user'} @${annForm.username} (UUID: ${res.argilla_user_id.slice(0, 8)}…).`
+                );
+            } else {
+                const res = await apiRequest('/annotators', {
+                    method: 'POST',
+                    body: {
+                        argilla_user_id: annForm.argilla_user_id.trim(),
+                        username: annForm.username.trim(),
+                        full_name: annForm.full_name.trim(),
+                        upi_id: annForm.upi_id.trim(),
+                        active: annForm.active,
+                        nda_signed: annForm.nda_signed,
+                        kyc_verified: annForm.kyc_verified,
+                    },
+                });
+                notify('success', `Saved annotator ${res.annotator?.username || annForm.username}.`);
+            }
+
             setAnnForm({
                 argilla_user_id: '',
                 username: '',
+                password: '',
                 full_name: '',
                 upi_id: '',
+                workspace_name: 'assam_intent_p3',
                 active: true,
                 nda_signed: true,
                 kyc_verified: true,
@@ -120,18 +154,55 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
                 onSubmit={handleSaveNewAnnotator}
                 className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-4"
             >
-                <h2 className="text-base font-medium text-white">Register New Annotator</h2>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-base font-medium text-white">Onboard Annotator</h2>
+                    <div className="flex items-center gap-1 bg-[#0e1016] border border-white/[0.06] rounded-full p-1 text-xs">
+                        <button
+                            type="button"
+                            onClick={() => setProvisionInArgilla(true)}
+                            className={`px-3 py-1 rounded-full cursor-pointer transition ${provisionInArgilla ? 'bg-[#2563eb] text-white font-medium' : 'text-[#8e92a4]'
+                                }`}
+                        >
+                            Create in Argilla + Ops
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setProvisionInArgilla(false)}
+                            className={`px-3 py-1 rounded-full cursor-pointer transition ${!provisionInArgilla ? 'bg-[#2563eb] text-white font-medium' : 'text-[#8e92a4]'
+                                }`}
+                        >
+                            Existing UUID Only
+                        </button>
+                    </div>
+                </div>
+
+                <div
+                    className={`grid grid-cols-1 sm:grid-cols-2 ${provisionInArgilla ? 'lg:grid-cols-5' : 'lg:grid-cols-4'
+                        } gap-2.5`}
+                >
+                    {provisionInArgilla ? (
+                        <input
+                            required
+                            type="password"
+                            minLength={8}
+                            placeholder="Argilla Password (min 8 chars)"
+                            value={annForm.password}
+                            onChange={(e) => setAnnForm({ ...annForm, password: e.target.value })}
+                            className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
+                        />
+                    ) : (
+                        <input
+                            required
+                            placeholder="Argilla User UUID"
+                            value={annForm.argilla_user_id}
+                            onChange={(e) => setAnnForm({ ...annForm, argilla_user_id: e.target.value })}
+                            className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs font-mono text-white"
+                        />
+                    )}
+
                     <input
                         required
-                        placeholder="Argilla User UUID"
-                        value={annForm.argilla_user_id}
-                        onChange={(e) => setAnnForm({ ...annForm, argilla_user_id: e.target.value })}
-                        className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs font-mono text-white"
-                    />
-                    <input
-                        required
-                        placeholder="Username"
+                        placeholder="Username (e.g. annotator_3)"
                         value={annForm.username}
                         onChange={(e) => setAnnForm({ ...annForm, username: e.target.value })}
                         className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
@@ -150,6 +221,14 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
                         onChange={(e) => setAnnForm({ ...annForm, upi_id: e.target.value })}
                         className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
                     />
+                    {provisionInArgilla && (
+                        <input
+                            placeholder="Workspace (e.g. assam_intent_p3)"
+                            value={annForm.workspace_name}
+                            onChange={(e) => setAnnForm({ ...annForm, workspace_name: e.target.value })}
+                            className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
+                        />
+                    )}
                 </div>
 
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -184,7 +263,7 @@ export default function AnnotatorsTab({ annotators, onRefreshAnnotators, notify 
                         type="submit"
                         className="w-full sm:w-auto bg-[#2563eb] hover:bg-blue-500 text-white font-semibold px-5 py-2.5 rounded-xl text-xs cursor-pointer"
                     >
-                        Save Annotator
+                        {provisionInArgilla ? 'Create & Register' : 'Save Annotator'}
                     </button>
                 </div>
             </form>

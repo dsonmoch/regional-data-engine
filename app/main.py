@@ -10,6 +10,8 @@ import re
 from typing import Any
 import secrets
 import base64
+from fastapi import Depends, Header, HTTPException
+from pydantic import BaseModel, Field
 
 from pathlib import Path
 from fastapi.responses import FileResponse
@@ -42,6 +44,8 @@ from fastapi.middleware.cors import CORSMiddleware
 ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "").strip()
 ADMIN_UI_USER = os.getenv("ADMIN_UI_USER", "admin")
 ADMIN_UI_PASS = os.getenv("ADMIN_UI_PASS", "")
+AUTH_SECRET = os.getenv("AUTH_SECRET_KEY", os.getenv("ADMIN_API_KEY", "dev-secret-change-me"))
+TOKEN_TTL_SECONDS = 60 * 60 * 12  # 12 hours
 
 app = FastAPI(title="Regional Data Factory — QA & Payout Engine", version="0.2.0")
 repo = AnnotationRepository(db_path=os.getenv("DB_PATH", "data/operations.db"))
@@ -60,6 +64,36 @@ DEFAULT_PII_PATTERNS: list[dict[str, str]] = [
     {"pattern": r"\b[a-zA-Z0-9.\-_]{2,}@[a-zA-Z0-9]{2,}\b", "replacement": "[UPI_OR_EMAIL]"},
 ]
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class CreatePanelUserRequest(BaseModel):
+    username: str = Field(..., min_length=2)
+    full_name: str = Field(..., min_length=1)
+    role: str = Field(default="admin")
+    password: str = Field(..., min_length=8)
+    permissions: dict[str, bool] | None = None
+
+
+class UpdateUserPermissionsRequest(BaseModel):
+    permissions: dict[str, bool]
+
+class ArgillaAnnotatorProvisionRequest(BaseModel):
+    username: str = Field(..., min_length=2)
+    password: str = Field(..., min_length=8)
+    full_name: str = Field(..., min_length=1)
+    upi_id: str = Field(..., min_length=3)
+    workspace_name: str | None = Field(default="assam_intent_p3")
+    role: str = Field(default="annotator")
+    active: bool = True
+    nda_signed: bool = False
+    kyc_verified: bool = False
+
+class BulkAssignWorkspacesRequest(BaseModel):
+    usernames: list[str] = Field(..., min_length=1)
+    workspace_names: list[str] = Field(..., min_length=1)
 
 class PayoutSettleRequest(BaseModel):
     project_id: int
@@ -144,6 +178,77 @@ class DeliverableRecord(BaseModel):
             raise ValueError("Field cannot be empty or whitespace")
         return trimmed
 
+def create_session_token(username: str, role: str) -> str:
+    payload = {"sub": username, "role": role, "exp": int(time.time()) + TOKEN_TTL_SECONDS}
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii")
+    sig = hmac.new(AUTH_SECRET.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def decode_session_token(token: str) -> dict[str, Any]:
+    try:
+        b64, sig = token.split(".", 1)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail="Malformed session token") from exc
+
+    expected_sig = hmac.new(AUTH_SECRET.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        raise HTTPException(status_code=401, detail="Invalid session signature")
+
+    payload = json.loads(base64.urlsafe_b64decode(b64.encode("ascii")).decode("utf-8"))
+    if int(payload.get("exp", 0)) < int(time.time()):
+        raise HTTPException(status_code=401, detail="Session expired, please log in again")
+    return payload
+
+
+def get_current_user(
+    authorization: str | None = Header(default=None),
+    x_admin_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(" ", 1)[1].strip()
+        payload = decode_session_token(token)
+        user = repo.get_panel_user(payload["sub"])
+        if not user or not user["active"]:
+            raise HTTPException(status_code=401, detail="User account disabled or missing")
+        return {
+            "username": user["username"],
+            "full_name": user["full_name"],
+            "role": user["role"],
+            "permissions": user["permissions"],
+        }
+
+    env_key = os.getenv("ADMIN_API_KEY", "").strip()
+    if env_key and x_admin_key and hmac.compare_digest(x_admin_key.strip(), env_key):
+        return {
+            "username": "api_owner",
+            "full_name": "API Owner",
+            "role": "owner",
+            "permissions": dict(repo.OWNER_PERMISSIONS),
+        }
+
+    raise HTTPException(status_code=401, detail="Authentication required")
+
+
+def require_owner(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    if user["role"] != "owner":
+        raise HTTPException(status_code=403, detail="Owner role required for this action")
+    return user
+
+
+def require_permission(permission_key: str):
+    def _dependency(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+        if user["role"] == "owner":
+            return user
+        if not (user.get("permissions") or {}).get(permission_key, False):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Permission '{permission_key}' is required for this action",
+            )
+        return user
+
+    return _dependency
 
 def verify_admin_key(
     x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
@@ -195,6 +300,199 @@ def _ensure_projects_table(conn: Any) -> None:
         """
     )
 
+
+@app.get("/auth/me")
+def get_me(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    return {"user": user}
+
+@app.post("/argilla/users", dependencies=[Depends(verify_admin_key)])
+def provision_argilla_annotator(req: ArgillaAnnotatorProvisionRequest) -> dict[str, Any]:
+    client = get_argilla_client()
+    username = req.username.strip()
+    full_name = req.full_name.strip()
+    parts = full_name.split(maxsplit=1)
+    first_name = parts[0]
+    last_name = parts[1] if len(parts) > 1 else ""
+
+    # 1. Reuse existing Argilla user if username already exists, otherwise create it
+    user = client.users(username=username)
+    created_in_argilla = False
+    if user is None:
+        try:
+            user = rg.User(
+                username=username,
+                password=req.password,
+                first_name=first_name,
+                last_name=last_name,
+                role=req.role,
+                client=client,
+            ).create()
+            created_in_argilla = True
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502, detail=f"Failed to create Argilla user: {exc}"
+            ) from exc
+
+    argilla_user_id = str(user.id)
+
+    # 2. Optionally assign the user to the target Argilla workspace
+    assigned_workspace = None
+    ws_name = (req.workspace_name or "").strip()
+    if ws_name:
+        ws = next((w for w in client.workspaces if w.name == ws_name), None)
+        if ws is None:
+            raise HTTPException(status_code=404, detail=f"Workspace '{ws_name}' not found")
+        user.add_to_workspace(ws)
+        assigned_workspace = ws_name
+
+    # 3. Upsert into local SQLite annotators table with the real Argilla UUID
+    annotator = repo.upsert_annotator(
+        argilla_user_id=argilla_user_id,
+        username=username,
+        full_name=full_name,
+        upi_id=req.upi_id.strip(),
+        active=req.active,
+        nda_signed=req.nda_signed,
+        kyc_verified=req.kyc_verified,
+    )
+
+    repo.log_audit(
+        event_type="argilla_annotator_provisioned",
+        actor="admin",
+        details={
+            "username": username,
+            "argilla_user_id": argilla_user_id,
+            "created_in_argilla": created_in_argilla,
+            "workspace": assigned_workspace,
+        },
+    )
+
+    return {
+        "status": "provisioned",
+        "created_in_argilla": created_in_argilla,
+        "argilla_user_id": argilla_user_id,
+        "workspace": assigned_workspace,
+        "annotator": annotator,
+    }
+
+@app.post("/auth/login")
+def login_panel_user(req: LoginRequest) -> dict[str, Any]:
+    user = repo.get_panel_user(req.username)
+    if not user or not user["active"] or not repo.verify_password(req.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    token = create_session_token(user["username"], user["role"])
+    repo.log_audit(event_type="panel_login", actor=user["username"], details={"role": user["role"]})
+    return {
+        "access_token": token,
+        "user": {
+            "username": user["username"],
+            "full_name": user["full_name"],
+            "role": user["role"],
+            "permissions": user["permissions"],
+        },
+    }
+
+
+@app.get("/auth/me")
+def get_me(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    return {"user": user}
+
+
+@app.get("/auth/users", dependencies=[Depends(require_owner)])
+def list_users() -> dict[str, Any]:
+    return {"users": repo.list_panel_users()}
+
+
+@app.post("/auth/users")
+def create_user(req: CreatePanelUserRequest, owner: dict[str, Any] = Depends(require_owner)) -> dict[str, Any]:
+    try:
+        created = repo.create_panel_user(
+            req.username, req.full_name, req.role, req.password, req.permissions
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=f"User '{req.username}' already exists") from exc
+
+    repo.log_audit(
+        event_type="panel_user_created",
+        actor=owner["username"],
+        details={"username": created["username"], "role": created["role"]},
+    )
+    return {"status": "created", "user": created}
+
+
+@app.put("/auth/users/{username}/permissions")
+def update_user_permissions(
+    username: str,
+    req: UpdateUserPermissionsRequest,
+    owner: dict[str, Any] = Depends(require_owner),
+) -> dict[str, Any]:
+    updated = repo.update_panel_user_permissions(username, req.permissions)
+    if not updated:
+        raise HTTPException(status_code=404, detail="User not found")
+    updated.pop("password_hash", None)
+    repo.log_audit(
+        event_type="panel_permissions_updated",
+        actor=owner["username"],
+        details={"target_user": username, "permissions": updated["permissions"]},
+    )
+    return {"status": "updated", "user": updated}
+
+
+@app.patch("/auth/users/{username}/toggle")
+def toggle_user_status(username: str, owner: dict[str, Any] = Depends(require_owner)) -> dict[str, Any]:
+    if username == owner["username"]:
+        raise HTTPException(status_code=400, detail="Cannot disable your own owner account")
+    target = repo.get_panel_user(username)
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    new_state = not bool(target["active"])
+    repo.set_panel_user_active(username, new_state)
+    repo.log_audit(
+        event_type="panel_user_toggled",
+        actor=owner["username"],
+        details={"username": username, "active": new_state},
+    )
+    return {"status": "updated", "username": username, "active": new_state}
+
+@app.post("/argilla/users/assign-workspaces", dependencies=[Depends(verify_admin_key)])
+def bulk_assign_argilla_workspaces(req: BulkAssignWorkspacesRequest) -> dict[str, Any]:
+    client = get_argilla_client()
+    clean_users = [u.strip() for u in req.usernames if u.strip()]
+    clean_ws_names = [w.strip() for w in req.workspace_names if w.strip()]
+
+    ws_map = {w.name: w for w in client.workspaces}
+    missing_ws = [w for w in clean_ws_names if w not in ws_map]
+    if missing_ws:
+        raise HTTPException(
+            status_code=404, detail=f"Workspaces not found: {', '.join(missing_ws)}"
+        )
+
+    assignments: list[dict[str, str]] = []
+    for uname in clean_users:
+        user = client.users(username=uname)
+        if user is None:
+            raise HTTPException(status_code=404, detail=f"Argilla user '{uname}' not found")
+        for wname in clean_ws_names:
+            user.add_to_workspace(ws_map[wname])
+            assignments.append({"username": uname, "workspace": wname})
+
+    repo.log_audit(
+        event_type="argilla_bulk_workspaces_assigned",
+        actor="admin",
+        details={
+            "usernames": clean_users,
+            "workspaces": clean_ws_names,
+            "total_assignments": len(assignments),
+        },
+    )
+    return {
+        "status": "assigned",
+        "count": len(assignments),
+        "assignments": assignments,
+    }
 
 @app.get("/projects", dependencies=[Depends(verify_admin_key)])
 def list_projects() -> dict[str, Any]:
