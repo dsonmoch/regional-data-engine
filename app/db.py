@@ -1,96 +1,159 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
 import os
-import sqlite3
 from pathlib import Path
+import sqlite3
+from typing import Iterator
 
-DB_PATH = os.getenv("DB_PATH", "data/operations.db")
+DEFAULT_DB_PATH = os.getenv("DB_PATH", "data/operations.db")
 
 
-def get_conn() -> sqlite3.Connection:
-    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
+def resolve_db_path(db_path: str | None = None) -> Path:
+    path = Path(db_path or os.getenv("DB_PATH") or DEFAULT_DB_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+DB_PATH: Path = resolve_db_path()
+
+
+@contextmanager
+def get_conn(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
+    resolved = resolve_db_path(db_path)
+    conn = sqlite3.connect(str(resolved), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA busy_timeout=15000;")
     conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
+    conn.execute("PRAGMA busy_timeout=10000;")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
-def init_db() -> None:
-    with get_conn() as conn:
+def init_db(db_path: str | None = None) -> None:
+    with get_conn(db_path) as conn:
         conn.executescript(
             """
-            CREATE TABLE IF NOT EXISTS projects (
+            CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT UNIQUE NOT NULL,
-                client_name TEXT NOT NULL,
-                task_type TEXT NOT NULL DEFAULT 'classification',
-                rate_per_task_inr REAL NOT NULL DEFAULT 4.5,
-                min_golden_accuracy REAL NOT NULL DEFAULT 0.85,
-                overlap_count INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL
+                username TEXT NOT NULL UNIQUE,
+                full_name TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'annotator')),
+                password_hash TEXT NOT NULL,
+                must_change_password INTEGER NOT NULL DEFAULT 1,
+                permissions_json TEXT NOT NULL DEFAULT '{}',
+                phone TEXT NOT NULL DEFAULT '',
+                upi_id TEXT NOT NULL DEFAULT '',
+                bank_account_last4 TEXT NOT NULL DEFAULT '',
+                ifsc_code TEXT NOT NULL DEFAULT '',
+                nda_signed INTEGER NOT NULL DEFAULT 0,
+                kyc_verified INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS annotators (
-                argilla_user_id TEXT PRIMARY KEY,
-                username TEXT NOT NULL,
-                full_name TEXT NOT NULL,
-                upi_id TEXT NOT NULL,
+            CREATE TABLE IF NOT EXISTS projects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                client_name TEXT NOT NULL,
+                task_type TEXT NOT NULL DEFAULT 'classification',
+                guidelines_md TEXT NOT NULL DEFAULT '',
+                labels_json TEXT NOT NULL DEFAULT '[]',
+                rate_per_task_inr REAL NOT NULL DEFAULT 4.5,
+                min_golden_accuracy_pct REAL NOT NULL DEFAULT 85.0,
+                overlap_count INTEGER NOT NULL DEFAULT 2,
                 active INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS project_assignments (
+                project_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                assigned_at TEXT NOT NULL,
+                PRIMARY KEY (project_id, user_id),
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS tasks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_id INTEGER NOT NULL REFERENCES projects(id),
-                external_id TEXT NOT NULL,
-                content_hash TEXT NOT NULL,
-                task_type TEXT NOT NULL DEFAULT 'classification',
+                project_id INTEGER NOT NULL,
+                external_ref TEXT NOT NULL DEFAULT '',
                 payload_json TEXT NOT NULL,
-                redacted_text TEXT NOT NULL,
                 is_golden INTEGER NOT NULL DEFAULT 0,
-                golden_label TEXT,
-                required_annotations INTEGER NOT NULL DEFAULT 1,
-                consensus_label TEXT,
-                consensus_status TEXT NOT NULL DEFAULT 'pending',
+                expected_label TEXT,
+                required_overlap INTEGER NOT NULL DEFAULT 2,
+                status TEXT NOT NULL DEFAULT 'open'
+                    CHECK (status IN ('open', 'consensus', 'disputed', 'adjudicated')),
+                final_label TEXT,
                 created_at TEXT NOT NULL,
-                UNIQUE(project_id, external_id),
-                UNIQUE(project_id, content_hash)
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS task_leases (
+                task_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                leased_until TEXT NOT NULL,
+                PRIMARY KEY (task_id, user_id),
+                FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS annotations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_id INTEGER NOT NULL REFERENCES tasks(id),
-                project_id INTEGER NOT NULL REFERENCES projects(id),
-                argilla_user_id TEXT NOT NULL,
-                response_json TEXT NOT NULL,
-                primary_label TEXT NOT NULL,
-                qa_passed INTEGER NOT NULL DEFAULT 1,
-                payout_inr REAL NOT NULL DEFAULT 0.0,
-                payout_batch_id INTEGER REFERENCES payout_batches(id),
+                project_id INTEGER NOT NULL,
+                task_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                human_label TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                time_spent_sec INTEGER NOT NULL DEFAULT 0,
+                is_golden INTEGER NOT NULL DEFAULT 0,
+                golden_passed INTEGER,
+                rate_inr REAL NOT NULL DEFAULT 0.0,
+                payout_status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (payout_status IN ('pending', 'approved', 'paid', 'rejected')),
+                payout_batch_id INTEGER,
                 submitted_at TEXT NOT NULL,
-                UNIQUE(task_id, argilla_user_id)
+                UNIQUE (task_id, user_id),
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+                FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS payout_batches (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_id INTEGER NOT NULL REFERENCES projects(id),
-                argilla_user_id TEXT NOT NULL,
+                project_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
                 task_count INTEGER NOT NULL,
-                amount_inr REAL NOT NULL,
-                gateway TEXT NOT NULL DEFAULT 'manual_upi',
-                gateway_payout_id TEXT,
+                gross_inr REAL NOT NULL,
+                tds_inr REAL NOT NULL DEFAULT 0.0,
+                net_inr REAL NOT NULL,
+                upi_id_snapshot TEXT NOT NULL,
                 payment_ref TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'settled',
-                paid_at TEXT NOT NULL
+                settled_by TEXT NOT NULL,
+                settled_at TEXT NOT NULL,
+                FOREIGN KEY (project_id) REFERENCES projects(id),
+                FOREIGN KEY (user_id) REFERENCES users(id)
             );
 
             CREATE TABLE IF NOT EXISTS audit_logs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 event_type TEXT NOT NULL,
                 actor TEXT NOT NULL,
-                details_json TEXT NOT NULL,
+                details_json TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL
             );
+
+            CREATE INDEX IF NOT EXISTS idx_tasks_project_status ON tasks(project_id, status);
+            CREATE INDEX IF NOT EXISTS idx_annotations_project_user ON annotations(project_id, user_id);
+            CREATE INDEX IF NOT EXISTS idx_annotations_payout_status ON annotations(payout_status);
+            CREATE INDEX IF NOT EXISTS idx_leases_until ON task_leases(leased_until);
             """
         )

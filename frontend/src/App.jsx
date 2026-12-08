@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiRequest, clearAuthSession, getApiConfig } from './api/client';
 import LoginScreen from './components/LoginScreen';
+import StudioLoginScreen from './components/StudioLoginScreen';
+import AnnotatorStudio from './annotator/AnnotatorStudio';
 import HeaderBar from './components/HeaderBar';
 import HeroMetrics from './components/HeroMetrics';
 import OverviewTab from './components/OverviewTab';
@@ -11,10 +13,15 @@ import OperationsTab from './components/OperationsTab';
 
 const NOTIFICATION_TIMEOUT_MS = 5000;
 
+function getRouteMode() {
+  return window.location.pathname.startsWith('/studio') ? 'studio' : 'ops';
+}
+
 export default function App() {
+  const [routeMode, setRouteMode] = useState(getRouteMode);
   const [currentUser, setCurrentUser] = useState(() => getApiConfig().user);
   const [activeTab, setActiveTab] = useState('overview');
-  const [projectId, setProjectId] = useState(3);
+  const [projectId, setProjectId] = useState(1);
   const [statusBanner, setStatusBanner] = useState(null);
   const [loading, setLoading] = useState(false);
   const [serverStatus, setServerStatus] = useState(null);
@@ -35,6 +42,13 @@ export default function App() {
 
   const bannerTimerRef = useRef(null);
   const isOwner = currentUser?.role === 'owner';
+  const isAnnotator = currentUser?.role === 'annotator';
+
+  useEffect(() => {
+    const onPopState = () => setRouteMode(getRouteMode());
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const clearBannerTimer = useCallback(() => {
     if (bannerTimerRef.current) {
@@ -62,11 +76,7 @@ export default function App() {
     setStatusBanner(null);
   }, [clearBannerTimer]);
 
-  useEffect(() => {
-    return () => {
-      clearBannerTimer();
-    };
-  }, [clearBannerTimer]);
+  useEffect(() => () => clearBannerTimer(), [clearBannerTimer]);
 
   const handleLogout = useCallback(() => {
     clearBannerTimer();
@@ -88,23 +98,23 @@ export default function App() {
     setProjects(projRes.projects || []);
     setStats(statsRes.annotators || []);
     setAdjudicationTasks(adjRes.tasks || []);
-    try {
-      const kRes = await apiRequest('/qa/kappa', { params: { project_id: projectId } });
-      setKappaInfo(kRes);
-    } catch {
-      setKappaInfo(null);
-    }
+    setKappaInfo(null);
   }, [projectId]);
 
   const loadProjectsAndArgilla = useCallback(async () => {
-    const [projRes, wsRes] = await Promise.all([
+    const [projRes, annRes] = await Promise.all([
       apiRequest('/projects').catch(() => ({ projects: [] })),
-      apiRequest('/argilla/workspaces').catch(() => ({ workspaces: [], users: [] })),
+      apiRequest('/annotators').catch(() => ({ annotators: [] })),
     ]);
     setProjects(projRes.projects || []);
     setWorkspacesData({
-      workspaces: wsRes.workspaces || [],
-      users: wsRes.users || [],
+      workspaces: ['assam_intent_p3', 'default'],
+      users: (annRes.annotators || []).map((a) => ({
+        id: a.id,
+        username: a.username,
+        role: a.role || 'annotator',
+        workspaces: [],
+      })),
     });
   }, []);
 
@@ -148,7 +158,7 @@ export default function App() {
   const currentUsername = currentUser?.username || null;
 
   const refreshAllData = useCallback(async () => {
-    if (!currentUsername) return;
+    if (!currentUsername || isAnnotator) return;
     setLoading(true);
     try {
       try {
@@ -184,6 +194,7 @@ export default function App() {
     }
   }, [
     currentUsername,
+    isAnnotator,
     loadOverviewAndQa,
     loadProjectsAndArgilla,
     loadAnnotators,
@@ -196,16 +207,10 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    if (currentUsername) {
+    if (currentUsername && !isAnnotator && routeMode === 'ops') {
       refreshAllData();
     }
-  }, [currentUsername, refreshAllData]);
-
-  useEffect(() => {
-    if (currentUser) {
-      refreshAllData();
-    }
-  }, [currentUser, refreshAllData]);
+  }, [currentUsername, isAnnotator, routeMode, refreshAllData]);
 
   const handleAdjudicate = async (taskId) => {
     const finalLabel = (adjudicateLabels[taskId] || '').trim();
@@ -268,13 +273,49 @@ export default function App() {
   );
 
   if (!currentUser) {
+    if (routeMode === 'studio') {
+      return (
+        <StudioLoginScreen
+          onLoginSuccess={(user) => {
+            setCurrentUser(user);
+            window.history.pushState({}, '', '/studio');
+            setRouteMode('studio');
+          }}
+          onBackToOps={() => {
+            window.history.pushState({}, '', '/');
+            setRouteMode('ops');
+          }}
+        />
+      );
+    }
+
     return (
       <LoginScreen
         onLoginSuccess={(user) => {
           setCurrentUser(user);
-          setActiveTab('overview');
-          notify('success', `Signed in as ${user.full_name} (${user.role}).`);
+          if (user.role === 'annotator') {
+            window.history.pushState({}, '', '/studio');
+            setRouteMode('studio');
+          } else {
+            window.history.pushState({}, '', '/');
+            setRouteMode('ops');
+            setActiveTab('overview');
+            notify('success', `Signed in as ${user.full_name} (${user.role}).`);
+          }
         }}
+      />
+    );
+  }
+
+  if (routeMode === 'studio' || isAnnotator) {
+    return (
+      <AnnotatorStudio
+        currentUser={currentUser}
+        onUserUpdated={(updated) => {
+          setCurrentUser(updated);
+          sessionStorage.setItem('indicops_user', JSON.stringify(updated));
+        }}
+        onLogout={handleLogout}
       />
     );
   }

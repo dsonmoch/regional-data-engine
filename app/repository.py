@@ -1,23 +1,27 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
 import os
 import secrets
-import sqlite3
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
-ALL_PERMISSIONS = [
+from app.db import get_conn, init_db
+
+ALL_PERMISSIONS: tuple[str, ...] = (
     "settle_payouts",
     "manage_projects",
     "manage_annotators",
     "adjudicate_qa",
     "export_and_backup",
     "manage_users",
-]
+)
 
-DEFAULT_ADMIN_PERMISSIONS = {
+OWNER_PERMISSIONS: dict[str, bool] = {key: True for key in ALL_PERMISSIONS}
+
+DEFAULT_ADMIN_PERMISSIONS: dict[str, bool] = {
     "settle_payouts": False,
     "manage_projects": True,
     "manage_annotators": True,
@@ -26,763 +30,1079 @@ DEFAULT_ADMIN_PERMISSIONS = {
     "manage_users": False,
 }
 
-OWNER_PERMISSIONS = {perm: True for perm in ALL_PERMISSIONS}
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
-def _hash_password_raw(password: str, salt: str | None = None) -> str:
-    salt_hex = salt or secrets.token_hex(16)
+def _utc_now_iso() -> str:
+    return _utc_now().isoformat()
+
+
+def hash_password(password: str, iterations: int = 200_000) -> str:
+    if not password or len(password) < 6:
+        raise ValueError("Password must be at least 6 characters long")
+    salt = secrets.token_hex(16)
     dk = hashlib.pbkdf2_hmac(
-        "sha256",
-        password.encode("utf-8"),
-        bytes.fromhex(salt_hex),
-        120_000,
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), iterations
     )
-    return f"{salt_hex}${dk.hex()}"
-
-
-def _verify_password_raw(password: str, stored_hash: str) -> bool:
-    try:
-        salt_hex, expected_hex = stored_hash.split("$", 1)
-    except ValueError:
-        return False
-    candidate = _hash_password_raw(password, salt=salt_hex).split("$", 1)[1]
-    return hmac.compare_digest(candidate, expected_hex)
-
-
-def hash_password(password: str, salt: str | None = None) -> str:
-    return _hash_password_raw(password, salt=salt)
+    return f"pbkdf2_sha256${iterations}${salt}${dk.hex()}"
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
-    return _verify_password_raw(password, stored_hash)
+    if not password or not stored_hash:
+        return False
+    try:
+        scheme, iters_str, salt, expected_hex = stored_hash.split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt.encode("utf-8"), int(iters_str)
+        )
+        return hmac.compare_digest(dk.hex(), expected_hex)
+    except Exception:
+        return False
 
 
-def normalize_permissions(
-    role: str, raw_perms: dict[str, Any] | str | None
-) -> dict[str, bool]:
-    if role == "owner":
+def normalize_permissions(role: str, raw_perms: dict[str, Any] | None = None) -> dict[str, bool]:
+    clean_role = role.strip().lower()
+    if clean_role == "owner":
         return dict(OWNER_PERMISSIONS)
-
-    parsed: dict[str, Any] = {}
-    if isinstance(raw_perms, str) and raw_perms.strip():
-        try:
-            parsed = json.loads(raw_perms)
-        except json.JSONDecodeError:
-            parsed = {}
-    elif isinstance(raw_perms, dict):
-        parsed = raw_perms
-
-    merged = dict(DEFAULT_ADMIN_PERMISSIONS)
-    for perm in ALL_PERMISSIONS:
-        if perm == "manage_users":
-            merged[perm] = False
-        elif perm in parsed:
-            merged[perm] = bool(parsed[perm])
-    return merged
+    if clean_role == "annotator":
+        return {}
+    base = dict(DEFAULT_ADMIN_PERMISSIONS)
+    if isinstance(raw_perms, dict):
+        for key in ALL_PERMISSIONS:
+            if key in raw_perms:
+                base[key] = bool(raw_perms[key])
+    return base
 
 
-class AnnotationRepository:
-    def __init__(self, db_path: str = "data/operations.db") -> None:
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_db()
-        self.ensure_bootstrap_owner()
+class Repository:
+    def __init__(self, db_path: str | None = None) -> None:
+        self.db_path = db_path or os.getenv("DB_PATH", "data/operations.db")
+        init_db(self.db_path)
+
+    def _conn(self):
+        return get_conn(self.db_path)
 
     @staticmethod
-    def hash_password(password: str, salt: str | None = None) -> str:
-        return _hash_password_raw(password, salt=salt)
+    def _serialize_user(row: Any, include_hash: bool = False) -> dict[str, Any]:
+        data = dict(row)
+        data["permissions"] = json.loads(data.pop("permissions_json", "{}") or "{}")
+        data["must_change_password"] = bool(data.get("must_change_password", 0))
+        data["nda_signed"] = bool(data.get("nda_signed", 0))
+        data["kyc_verified"] = bool(data.get("kyc_verified", 0))
+        data["active"] = bool(data.get("active", 1))
+        if not include_hash:
+            data.pop("password_hash", None)
+        return data
 
-    @staticmethod
-    def verify_password(password: str, stored_hash: str) -> bool:
-        return _verify_password_raw(password, stored_hash)
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
-
-    def _init_db(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS completed_tasks (
-                    project_id INTEGER NOT NULL,
-                    task_id INTEGER NOT NULL,
-                    annotator_email TEXT NOT NULL,
-                    clean_text TEXT NOT NULL,
-                    human_label TEXT NOT NULL,
-                    is_golden INTEGER NOT NULL DEFAULT 0,
-                    expected_label TEXT,
-                    qa_passed INTEGER NOT NULL DEFAULT 1,
-                    payout_inr REAL NOT NULL DEFAULT 0.0,
-                    payout_status TEXT NOT NULL DEFAULT 'unpaid',
-                    payout_batch_id INTEGER,
-                    submitted_at TEXT NOT NULL,
-                    PRIMARY KEY (project_id, task_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS annotators (
-                    argilla_user_id TEXT PRIMARY KEY,
-                    username TEXT NOT NULL UNIQUE,
-                    full_name TEXT NOT NULL,
-                    upi_id TEXT NOT NULL,
-                    active INTEGER NOT NULL DEFAULT 1,
-                    created_at TEXT NOT NULL,
-                    nda_signed INTEGER NOT NULL DEFAULT 0,
-                    kyc_verified INTEGER NOT NULL DEFAULT 0,
-                    verified_at TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS payout_batches (
-                    batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    project_id INTEGER NOT NULL,
-                    argilla_user_id TEXT NOT NULL,
-                    task_count INTEGER NOT NULL,
-                    amount_inr REAL NOT NULL,
-                    payment_ref TEXT NOT NULL,
-                    paid_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS ingestion_batches (
-                    batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    project_id INTEGER NOT NULL,
-                    dataset_name TEXT NOT NULL,
-                    workspace TEXT NOT NULL,
-                    task_count INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS panel_users (
-                    username TEXT PRIMARY KEY,
-                    full_name TEXT NOT NULL,
-                    role TEXT NOT NULL CHECK (role IN ('owner', 'admin')),
-                    password_hash TEXT NOT NULL,
-                    permissions_json TEXT NOT NULL DEFAULT '{}',
-                    active INTEGER NOT NULL DEFAULT 1,
-                    created_at TEXT NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_tasks_annotator
-                ON completed_tasks (project_id, annotator_email);
-
-                CREATE TABLE IF NOT EXISTS audit_logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_type TEXT NOT NULL,
-                actor TEXT NOT NULL,
-                details_json TEXT NOT NULL DEFAULT '{}',
-                created_at TEXT NOT NULL
-                );
-                """
-            )
-
-            annotator_cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(annotators);").fetchall()
-            }
-            if annotator_cols and "argilla_user_id" not in annotator_cols:
-                conn.execute("DROP TABLE annotators;")
-                conn.execute(
-                    """
-                    CREATE TABLE annotators (
-                        argilla_user_id TEXT PRIMARY KEY,
-                        username TEXT NOT NULL UNIQUE,
-                        full_name TEXT NOT NULL,
-                        upi_id TEXT NOT NULL,
-                        active INTEGER NOT NULL DEFAULT 1,
-                        created_at TEXT NOT NULL,
-                        nda_signed INTEGER NOT NULL DEFAULT 0,
-                        kyc_verified INTEGER NOT NULL DEFAULT 0,
-                        verified_at TEXT
-                    );
-                    """
-                )
-
-            annotator_cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(annotators);").fetchall()
-            }
-            if "nda_signed" not in annotator_cols:
-                conn.execute(
-                    "ALTER TABLE annotators ADD COLUMN nda_signed INTEGER NOT NULL DEFAULT 0;"
-                )
-            if "kyc_verified" not in annotator_cols:
-                conn.execute(
-                    "ALTER TABLE annotators ADD COLUMN kyc_verified INTEGER NOT NULL DEFAULT 0;"
-                )
-            if "verified_at" not in annotator_cols:
-                conn.execute("ALTER TABLE annotators ADD COLUMN verified_at TEXT;")
-
-            existing_cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(completed_tasks);").fetchall()
-            }
-            if "payout_status" not in existing_cols:
-                conn.execute(
-                    "ALTER TABLE completed_tasks ADD COLUMN payout_status TEXT NOT NULL DEFAULT 'unpaid';"
-                )
-            if "payout_batch_id" not in existing_cols:
-                conn.execute(
-                    "ALTER TABLE completed_tasks ADD COLUMN payout_batch_id INTEGER;"
-                )
-
-            panel_cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(panel_users);").fetchall()
-            }
-            if "permissions_json" not in panel_cols:
-                conn.execute(
-                    "ALTER TABLE panel_users ADD COLUMN permissions_json TEXT NOT NULL DEFAULT '{}';"
-                )
-
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_tasks_payout_status
-                ON completed_tasks (project_id, annotator_email, payout_status);
-                """
-            )
-
-    def _serialize_panel_user(
-        self, row: dict[str, Any], include_password: bool = False
-    ) -> dict[str, Any]:
-        out = {
-            "username": row["username"],
-            "full_name": row["full_name"],
-            "role": row["role"],
-            "active": bool(row["active"]),
-            "permissions": normalize_permissions(row["role"], row.get("permissions_json")),
-            "created_at": row["created_at"],
-        }
-        if include_password and "password_hash" in row:
-            out["password_hash"] = row["password_hash"]
-        return out
-
-    def ensure_bootstrap_owner(self) -> None:
-        with self._connect() as conn:
-            row = conn.execute("SELECT COUNT(*) AS cnt FROM panel_users").fetchone()
-            if row and row["cnt"] == 0:
-                owner_user = os.getenv("OWNER_USERNAME", "davidson").strip()
-                owner_pass = os.getenv("OWNER_PASSWORD", "ChangeMe123!").strip()
-                owner_name = os.getenv("OWNER_FULL_NAME", "Davidson Mochahari").strip()
-                conn.execute(
-                    """
-                    INSERT INTO panel_users (
-                        username, full_name, role, password_hash, permissions_json, active, created_at
-                    )
-                    VALUES (?, ?, 'owner', ?, ?, 1, ?)
-                    """,
-                    (
-                        owner_user,
-                        owner_name,
-                        self.hash_password(owner_pass),
-                        json.dumps(OWNER_PERMISSIONS),
-                        datetime.now(timezone.utc).isoformat(),
-                    ),
-                )
-
-    def get_panel_user(self, username: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT username, full_name, role, password_hash, permissions_json, active, created_at
-                FROM panel_users
-                WHERE username = ?
-                """,
-                (username.strip(),),
-            ).fetchone()
-            return self._serialize_panel_user(dict(row), include_password=True) if row else None
-
-    def list_panel_users(self) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT username, full_name, role, permissions_json, active, created_at
-                FROM panel_users
-                ORDER BY role DESC, username ASC
-                """
-            ).fetchall()
-            return [self._serialize_panel_user(dict(r), include_password=False) for r in rows]
-
-    def create_panel_user(
-        self,
-        username: str,
-        full_name: str,
-        role: str,
-        password: str,
-        permissions: dict[str, bool] | None = None,
-    ) -> dict[str, Any]:
-        if role not in ("owner", "admin"):
-            raise ValueError("Role must be 'owner' or 'admin'")
-        now = datetime.now(timezone.utc).isoformat()
-        perms = normalize_permissions(role, permissions)
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO panel_users (
-                    username, full_name, role, password_hash, permissions_json, active, created_at
-                )
-                VALUES (?, ?, ?, ?, ?, 1, ?)
-                """,
-                (
-                    username.strip(),
-                    full_name.strip(),
-                    role,
-                    self.hash_password(password),
-                    json.dumps(perms),
-                    now,
-                ),
-            )
-        return {
-            "username": username.strip(),
-            "full_name": full_name.strip(),
-            "role": role,
-            "active": True,
-            "permissions": perms,
-            "created_at": now,
-        }
-
-    def update_panel_user_permissions(
-        self, username: str, permissions: dict[str, bool]
-    ) -> dict[str, Any] | None:
-        existing = self.get_panel_user(username)
-        if not existing:
-            return None
-        perms = normalize_permissions(existing["role"], permissions)
-        with self._connect() as conn:
-            conn.execute(
-                "UPDATE panel_users SET permissions_json = ? WHERE username = ?",
-                (json.dumps(perms), username.strip()),
-            )
-        return self.get_panel_user(username)
-
-    def set_panel_user_active(self, username: str, active: bool) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                "UPDATE panel_users SET active = ? WHERE username = ?",
-                (1 if active else 0, username.strip()),
-            )
-
-    def upsert_annotator(
-        self,
-        *,
-        argilla_user_id: str,
-        username: str,
-        full_name: str,
-        upi_id: str,
-        active: bool = True,
-        nda_signed: bool = False,
-        kyc_verified: bool = False,
-    ) -> dict[str, Any]:
-        created_at = datetime.now(timezone.utc).isoformat()
-        verified_at = created_at if (nda_signed and kyc_verified) else None
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO annotators (
-                    argilla_user_id, username, full_name, upi_id,
-                    active, created_at, nda_signed, kyc_verified, verified_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(argilla_user_id) DO UPDATE SET
-                    username = excluded.username,
-                    full_name = excluded.full_name,
-                    upi_id = excluded.upi_id,
-                    active = excluded.active,
-                    nda_signed = excluded.nda_signed,
-                    kyc_verified = excluded.kyc_verified,
-                    verified_at = COALESCE(excluded.verified_at, annotators.verified_at)
-                """,
-                (
-                    argilla_user_id,
-                    username,
-                    full_name,
-                    upi_id,
-                    int(active),
-                    created_at,
-                    int(nda_signed),
-                    int(kyc_verified),
-                    verified_at,
-                ),
-            )
-        return {
-            "argilla_user_id": argilla_user_id,
-            "username": username,
-            "full_name": full_name,
-            "upi_id": upi_id,
-            "active": bool(active),
-            "nda_signed": bool(nda_signed),
-            "kyc_verified": bool(kyc_verified),
-        }
-
-    def list_annotators(self) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT
-                    argilla_user_id, username, full_name, upi_id,
-                    active, nda_signed, kyc_verified, verified_at, created_at
-                FROM annotators
-                ORDER BY created_at DESC
-                """
-            ).fetchall()
-            return [
-                {
-                    **dict(row),
-                    "active": bool(row["active"]),
-                    "nda_signed": bool(row["nda_signed"]),
-                    "kyc_verified": bool(row["kyc_verified"]),
-                }
-                for row in rows
-            ]
-
-    def upsert_annotation(
-        self,
-        *,
-        project_id: int,
-        task_id: int,
-        annotator_email: str,
-        clean_text: str,
-        human_label: str,
-        is_golden: bool,
-        expected_label: str | None,
-        rate_inr: float,
-    ) -> dict[str, Any]:
-        qa_passed = (not is_golden) or (human_label == expected_label)
-        payout_inr = round(rate_inr, 2) if qa_passed else 0.0
-        submitted_at = datetime.now(timezone.utc).isoformat()
-
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO completed_tasks (
-                    project_id, task_id, annotator_email, clean_text,
-                    human_label, is_golden, expected_label, qa_passed,
-                    payout_inr, payout_status, submitted_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unpaid', ?)
-                ON CONFLICT(project_id, task_id) DO UPDATE SET
-                    annotator_email = excluded.annotator_email,
-                    clean_text = excluded.clean_text,
-                    human_label = excluded.human_label,
-                    is_golden = excluded.is_golden,
-                    expected_label = excluded.expected_label,
-                    qa_passed = excluded.qa_passed,
-                    payout_inr = excluded.payout_inr,
-                    payout_status = CASE
-                        WHEN completed_tasks.payout_status = 'paid'
-                             AND completed_tasks.payout_inr = excluded.payout_inr
-                        THEN 'paid'
-                        ELSE 'unpaid'
-                    END,
-                    submitted_at = excluded.submitted_at
-                """,
-                (
-                    project_id,
-                    task_id,
-                    annotator_email,
-                    clean_text,
-                    human_label,
-                    int(is_golden),
-                    expected_label,
-                    int(qa_passed),
-                    payout_inr,
-                    submitted_at,
-                ),
-            )
-
-        return {
-            "project_id": project_id,
-            "task_id": task_id,
-            "annotator_email": annotator_email,
-            "human_label": human_label,
-            "is_golden": is_golden,
-            "qa_passed": qa_passed,
-            "payout_inr": payout_inr,
-        }
-
-    def get_annotator_stats(self, project_id: int | None = None) -> list[dict[str, Any]]:
-        query = """
-            SELECT
-                t.project_id,
-                t.annotator_email,
-                u.username,
-                u.full_name,
-                u.upi_id,
-                COUNT(*) AS total_submitted,
-                SUM(t.qa_passed) AS approved_tasks,
-                SUM(t.is_golden) AS golden_tasks_seen,
-                ROUND(
-                    100.0 * SUM(CASE WHEN t.is_golden = 1 AND t.qa_passed = 1 THEN 1 ELSE 0 END)
-                    / NULLIF(SUM(t.is_golden), 0),
-                    1
-                ) AS golden_accuracy_pct,
-                ROUND(SUM(t.payout_inr), 2) AS total_payout_inr,
-                ROUND(
-                    SUM(CASE WHEN t.payout_status = 'unpaid' THEN t.payout_inr ELSE 0.0 END),
-                    2
-                ) AS unpaid_payout_inr,
-                ROUND(
-                    SUM(CASE WHEN t.payout_status = 'paid' THEN t.payout_inr ELSE 0.0 END),
-                    2
-                ) AS paid_payout_inr
-            FROM completed_tasks t
-            LEFT JOIN annotators u
-                ON t.annotator_email = u.argilla_user_id
-        """
-        params: list[Any] = []
-        if project_id is not None:
-            query += " WHERE t.project_id = ?"
-            params.append(project_id)
-
-        query += """
-            GROUP BY
-                t.project_id, t.annotator_email,
-                u.username, u.full_name, u.upi_id
-            ORDER BY total_payout_inr DESC
-        """
-
-        with self._connect() as conn:
-            rows = conn.execute(query, params).fetchall()
-            return [dict(row) for row in rows]
-
-    def get_unpaid_payouts(self, project_id: int | None = None) -> list[dict[str, Any]]:
-        query = """
-            SELECT
-                t.project_id,
-                t.annotator_email AS argilla_user_id,
-                COALESCE(u.username, 'unregistered') AS username,
-                COALESCE(u.full_name, 'Unregistered Annotator') AS full_name,
-                COALESCE(u.upi_id, 'MISSING_UPI') AS upi_id,
-                COUNT(*) AS payable_tasks,
-                ROUND(SUM(t.payout_inr), 2) AS unpaid_amount_inr
-            FROM completed_tasks t
-            LEFT JOIN annotators u
-                ON t.annotator_email = u.argilla_user_id
-            WHERE t.payout_status = 'unpaid' AND t.payout_inr > 0
-        """
-        params: list[Any] = []
-        if project_id is not None:
-            query += " AND t.project_id = ?"
-            params.append(project_id)
-
-        query += """
-            GROUP BY
-                t.project_id, t.annotator_email,
-                u.username, u.full_name, u.upi_id
-            ORDER BY unpaid_amount_inr DESC
-        """
-
-        with self._connect() as conn:
-            rows = conn.execute(query, params).fetchall()
-            return [dict(row) for row in rows]
-
-    def settle_payout(
-        self,
-        *,
-        project_id: int,
-        argilla_user_id: str,
-        payment_ref: str,
-        min_golden_accuracy_pct: float = 85.0,
-    ) -> dict[str, Any]:
-        paid_at = datetime.now(timezone.utc).isoformat()
-        conn = self._connect()
-        conn.isolation_level = None
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            summary = conn.execute(
-                """
-                SELECT
-                    COALESCE(SUM(CASE
-                        WHEN payout_status = 'unpaid' AND payout_inr > 0 THEN 1
-                        ELSE 0
-                    END), 0) AS task_count,
-                    COALESCE(ROUND(SUM(CASE
-                        WHEN payout_status = 'unpaid' AND payout_inr > 0 THEN payout_inr
-                        ELSE 0.0
-                    END), 2), 0.0) AS amount_inr,
-                    COALESCE(SUM(is_golden), 0) AS golden_task_count,
-                    COALESCE(SUM(CASE
-                        WHEN is_golden = 1 AND qa_passed = 1 THEN 1
-                        ELSE 0
-                    END), 0) AS golden_passed_count
-                FROM completed_tasks
-                WHERE project_id = ?
-                  AND annotator_email = ?
-                """,
-                (project_id, argilla_user_id),
-            ).fetchone()
-
-            task_count = int(summary["task_count"])
-            amount_inr = float(summary["amount_inr"])
-            if task_count == 0 or amount_inr <= 0:
-                conn.execute("COMMIT")
-                return {
-                    "status": "nothing_to_settle",
-                    "project_id": project_id,
-                    "argilla_user_id": argilla_user_id,
-                }
-
-            golden_task_count = int(summary["golden_task_count"])
-            golden_accuracy_pct = (
-                100.0 * int(summary["golden_passed_count"]) / golden_task_count
-                if golden_task_count
-                else None
-            )
-            if (
-                golden_accuracy_pct is not None
-                and golden_accuracy_pct < min_golden_accuracy_pct
-            ):
-                conn.execute("COMMIT")
-                return {
-                    "status": "qa_threshold_not_met",
-                    "project_id": project_id,
-                    "argilla_user_id": argilla_user_id,
-                    "golden_accuracy_pct": round(golden_accuracy_pct, 1),
-                    "min_golden_accuracy_pct": min_golden_accuracy_pct,
-                }
-
-            cur = conn.execute(
-                """
-                INSERT INTO payout_batches (
-                    project_id, argilla_user_id, task_count, amount_inr, payment_ref, paid_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (project_id, argilla_user_id, task_count, amount_inr, payment_ref, paid_at),
-            )
-            batch_id = int(cur.lastrowid)
-
-            conn.execute(
-                """
-                UPDATE completed_tasks
-                SET payout_status = 'paid',
-                    payout_batch_id = ?
-                WHERE project_id = ?
-                  AND annotator_email = ?
-                  AND payout_status = 'unpaid'
-                  AND payout_inr > 0
-                """,
-                (batch_id, project_id, argilla_user_id),
-            )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
-
-        return {
-            "status": "settled",
-            "batch_id": batch_id,
-            "project_id": project_id,
-            "argilla_user_id": argilla_user_id,
-            "task_count": task_count,
-            "amount_inr": amount_inr,
-            "payment_ref": payment_ref,
-            "paid_at": paid_at,
-        }
-
-    def record_ingestion_batch(
-        self,
-        *,
-        project_id: int,
-        dataset_name: str,
-        workspace: str,
-        task_count: int,
-    ) -> int:
-        created_at = datetime.now(timezone.utc).isoformat()
-        with self._connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO ingestion_batches (
-                    project_id, dataset_name, workspace, task_count, created_at
-                )
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (project_id, dataset_name, workspace, task_count, created_at),
-            )
-            return int(cur.lastrowid)
-
-    def list_payout_batches(self, project_id: int | None = None) -> list[dict[str, Any]]:
-        query = """
-            SELECT
-                b.batch_id,
-                b.project_id,
-                b.argilla_user_id,
-                u.username,
-                u.full_name,
-                u.upi_id,
-                b.task_count,
-                b.amount_inr,
-                b.payment_ref,
-                b.paid_at
-            FROM payout_batches b
-            LEFT JOIN annotators u
-                ON b.argilla_user_id = u.argilla_user_id
-        """
-        params: list[Any] = []
-        if project_id is not None:
-            query += " WHERE b.project_id = ?"
-            params.append(project_id)
-
-        query += " ORDER BY b.batch_id DESC"
-
-        with self._connect() as conn:
-            rows = conn.execute(query, params).fetchall()
-            return [dict(row) for row in rows]
-
-    def fetch_deliverable_records(self, project_id: int) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT
-                    task_id,
-                    clean_text AS text,
-                    human_label AS label,
-                    submitted_at
-                FROM completed_tasks
-                WHERE project_id = ? AND qa_passed = 1 AND is_golden = 0
-                ORDER BY task_id ASC
-                """,
-                (project_id,),
-            ).fetchall()
-            return [dict(row) for row in rows]
-
+    # -------------------- Audit Logging --------------------
     def log_audit(
         self,
-        *,
         event_type: str,
         actor: str,
-        details: dict[str, Any] | str | None = None,
-    ) -> int:
-        created_at = datetime.now(timezone.utc).isoformat()
-        if isinstance(details, str):
-            details_json = details
-        else:
-            details_json = json.dumps(details or {})
-
-        with self._connect() as conn:
-            cur = conn.execute(
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        now_iso = _utc_now_iso()
+        with self._conn() as conn:
+            conn.execute(
                 """
                 INSERT INTO audit_logs (event_type, actor, details_json, created_at)
                 VALUES (?, ?, ?, ?)
                 """,
-                (event_type, actor, details_json, created_at),
+                (event_type, actor, json.dumps(details or {}, ensure_ascii=False), now_iso),
             )
-            return int(cur.lastrowid)
 
     def list_audit_logs(self, limit: int = 35) -> list[dict[str, Any]]:
         safe_limit = max(1, min(int(limit), 500))
-        with self._connect() as conn:
+        with self._conn() as conn:
             rows = conn.execute(
                 """
-                SELECT id, event_type, actor, details_json AS details, created_at
+                SELECT id, event_type, actor, details_json, created_at
                 FROM audit_logs
                 ORDER BY id DESC
                 LIMIT ?
                 """,
                 (safe_limit,),
             ).fetchall()
-            return [dict(row) for row in rows]
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                item["details"] = json.loads(item.pop("details_json", "{}") or "{}")
+                out.append(item)
+            return out
+
+    # -------------------- Users & Auth --------------------
+    def create_user(
+        self,
+        *,
+        username: str,
+        full_name: str,
+        role: str,
+        password: str,
+        must_change_password: bool = True,
+        permissions: dict[str, Any] | None = None,
+        phone: str = "",
+        upi_id: str = "",
+        bank_account_last4: str = "",
+        ifsc_code: str = "",
+        nda_signed: bool = False,
+        kyc_verified: bool = False,
+        active: bool = True,
+    ) -> dict[str, Any]:
+        clean_username = username.strip().lower()
+        clean_role = role.strip().lower()
+        if clean_role not in ("owner", "admin", "annotator"):
+            raise ValueError("Role must be 'owner', 'admin', or 'annotator'")
+        if not clean_username:
+            raise ValueError("Username cannot be empty")
+        if not full_name.strip():
+            raise ValueError("Full name cannot be empty")
+
+        now_iso = _utc_now_iso()
+        perms = normalize_permissions(clean_role, permissions)
+        pw_hash = hash_password(password)
+
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO users (
+                    username, full_name, role, password_hash, must_change_password,
+                    permissions_json, phone, upi_id, bank_account_last4, ifsc_code,
+                    nda_signed, kyc_verified, active, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_username,
+                    full_name.strip(),
+                    clean_role,
+                    pw_hash,
+                    int(must_change_password),
+                    json.dumps(perms),
+                    phone.strip(),
+                    upi_id.strip(),
+                    bank_account_last4.strip()[:4],
+                    ifsc_code.strip().upper(),
+                    int(nda_signed),
+                    int(kyc_verified),
+                    int(active),
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            user_id = int(cur.lastrowid)
+        user = self.get_user_by_id(user_id)
+        assert user is not None
+        return user
+
+    def get_user_by_username(
+        self, username: str, include_hash: bool = False
+    ) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM users WHERE username = ?", (username.strip().lower(),)
+            ).fetchone()
+            return self._serialize_user(row, include_hash=include_hash) if row else None
+
+    def get_user_by_id(
+        self, user_id: int, include_hash: bool = False
+    ) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            return self._serialize_user(row, include_hash=include_hash) if row else None
+
+    def list_users(self, role: str | None = None) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            if role:
+                rows = conn.execute(
+                    "SELECT * FROM users WHERE role = ? ORDER BY id ASC",
+                    (role.strip().lower(),),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+            return [self._serialize_user(r) for r in rows]
+
+    def update_user_permissions(
+        self, username: str, permissions: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        target = self.get_user_by_username(username)
+        if not target:
+            return None
+        if target["role"] == "owner":
+            perms = dict(OWNER_PERMISSIONS)
+        elif target["role"] == "annotator":
+            perms = {}
+        else:
+            perms = normalize_permissions("admin", permissions)
+
+        now_iso = _utc_now_iso()
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE users SET permissions_json = ?, updated_at = ? WHERE username = ?",
+                (json.dumps(perms), now_iso, target["username"]),
+            )
+        return self.get_user_by_username(target["username"])
+
+    def set_user_active(self, username: str, active: bool) -> dict[str, Any] | None:
+        target = self.get_user_by_username(username)
+        if not target:
+            return None
+        now_iso = _utc_now_iso()
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE users SET active = ?, updated_at = ? WHERE username = ?",
+                (int(active), now_iso, target["username"]),
+            )
+        return self.get_user_by_username(target["username"])
+
+    def admin_update_annotator_compliance(
+        self,
+        username: str,
+        *,
+        full_name: str | None = None,
+        phone: str | None = None,
+        upi_id: str | None = None,
+        nda_signed: bool | None = None,
+        kyc_verified: bool | None = None,
+        active: bool | None = None,
+    ) -> dict[str, Any] | None:
+        target = self.get_user_by_username(username)
+        if not target:
+            return None
+
+        new_name = full_name.strip() if full_name is not None else target["full_name"]
+        new_phone = phone.strip() if phone is not None else target["phone"]
+        new_upi = upi_id.strip() if upi_id is not None else target["upi_id"]
+        new_nda = int(nda_signed) if nda_signed is not None else int(target["nda_signed"])
+        new_kyc = int(kyc_verified) if kyc_verified is not None else int(target["kyc_verified"])
+        new_active = int(active) if active is not None else int(target["active"])
+        now_iso = _utc_now_iso()
+
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE users
+                SET full_name = ?, phone = ?, upi_id = ?,
+                    nda_signed = ?, kyc_verified = ?, active = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_name,
+                    new_phone,
+                    new_upi,
+                    new_nda,
+                    new_kyc,
+                    new_active,
+                    now_iso,
+                    target["id"],
+                ),
+            )
+        return self.get_user_by_id(target["id"])
+
+    def reset_user_password(
+        self, username: str, temp_password: str, require_change: bool = True
+    ) -> dict[str, Any] | None:
+        target = self.get_user_by_username(username)
+        if not target:
+            return None
+        pw_hash = hash_password(temp_password)
+        now_iso = _utc_now_iso()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE users
+                SET password_hash = ?, must_change_password = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (pw_hash, int(require_change), now_iso, target["id"]),
+            )
+        return self.get_user_by_id(target["id"])
+
+    def change_own_password(
+        self, user_id: int, current_password: str, new_password: str
+    ) -> dict[str, Any]:
+        if not new_password or len(new_password) < 8:
+            raise ValueError("New password must be at least 8 characters long")
+        existing = self.get_user_by_id(user_id, include_hash=True)
+        if not existing:
+            raise ValueError("User not found")
+        if not verify_password(current_password, existing["password_hash"]):
+            raise ValueError("Current password is incorrect")
+
+        now_iso = _utc_now_iso()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE users
+                SET password_hash = ?, must_change_password = 0, updated_at = ?
+                WHERE id = ?
+                """,
+                (hash_password(new_password), now_iso, user_id),
+            )
+        updated = self.get_user_by_id(user_id)
+        assert updated is not None
+        return updated
+
+    def update_own_profile(
+        self,
+        user_id: int,
+        *,
+        full_name: str,
+        phone: str,
+        upi_id: str,
+        bank_account_last4: str = "",
+        ifsc_code: str = "",
+    ) -> dict[str, Any]:
+        if not full_name.strip():
+            raise ValueError("Full name cannot be empty")
+        now_iso = _utc_now_iso()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE users
+                SET full_name = ?, phone = ?, upi_id = ?,
+                    bank_account_last4 = ?, ifsc_code = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    full_name.strip(),
+                    phone.strip(),
+                    upi_id.strip(),
+                    bank_account_last4.strip()[:4],
+                    ifsc_code.strip().upper(),
+                    now_iso,
+                    user_id,
+                ),
+            )
+        updated = self.get_user_by_id(user_id)
+        assert updated is not None
+        return updated
+
+    # -------------------- Projects & Assignments --------------------
+    def create_project(
+        self,
+        *,
+        name: str,
+        client_name: str,
+        task_type: str = "classification",
+        guidelines_md: str = "",
+        labels: list[str] | None = None,
+        rate_per_task_inr: float = 4.5,
+        min_golden_accuracy_pct: float = 85.0,
+        overlap_count: int = 2,
+    ) -> dict[str, Any]:
+        now_iso = _utc_now_iso()
+        clean_labels = [str(x).strip() for x in (labels or []) if str(x).strip()]
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO projects (
+                    name, client_name, task_type, guidelines_md, labels_json,
+                    rate_per_task_inr, min_golden_accuracy_pct, overlap_count,
+                    active, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    name.strip(),
+                    client_name.strip(),
+                    task_type.strip(),
+                    guidelines_md.strip(),
+                    json.dumps(clean_labels, ensure_ascii=False),
+                    float(rate_per_task_inr),
+                    float(min_golden_accuracy_pct),
+                    max(1, int(overlap_count)),
+                    now_iso,
+                ),
+            )
+            pid = int(cur.lastrowid)
+        proj = self.get_project(pid)
+        assert proj is not None
+        return proj
+
+    def get_project(self, project_id: int) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM projects WHERE id = ?", (project_id,)
+            ).fetchone()
+            if not row:
+                return None
+            data = dict(row)
+            data["labels"] = json.loads(data.pop("labels_json", "[]") or "[]")
+            data["active"] = bool(data["active"])
+            return data
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT p.*,
+                       (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id) AS total_tasks,
+                       (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.status = 'open') AS open_tasks,
+                       (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.status = 'disputed') AS disputed_tasks,
+                       (SELECT COUNT(*) FROM project_assignments pa WHERE pa.project_id = p.id) AS assigned_workers
+                FROM projects p
+                ORDER BY p.id DESC
+                """
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                item["labels"] = json.loads(item.pop("labels_json", "[]") or "[]")
+                item["active"] = bool(item["active"])
+                out.append(item)
+            return out
+
+    def assign_users_to_project(self, project_id: int, user_ids: list[int]) -> int:
+        now_iso = _utc_now_iso()
+        added = 0
+        with self._conn() as conn:
+            for uid in set(int(u) for u in user_ids):
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO project_assignments (project_id, user_id, assigned_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (project_id, uid, now_iso),
+                )
+                added += cur.rowcount
+        return added
+
+    def list_project_assignments(self, project_id: int) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT u.id, u.username, u.full_name, u.role, u.upi_id,
+                       u.nda_signed, u.kyc_verified, u.active, pa.assigned_at
+                FROM project_assignments pa
+                JOIN users u ON u.id = pa.user_id
+                WHERE pa.project_id = ?
+                ORDER BY u.full_name ASC
+                """,
+                (project_id,),
+            ).fetchall()
+            return [
+                {
+                    **dict(r),
+                    "nda_signed": bool(r["nda_signed"]),
+                    "kyc_verified": bool(r["kyc_verified"]),
+                    "active": bool(r["active"]),
+                }
+                for r in rows
+            ]
+
+    # -------------------- Tasks, Leases & Annotations --------------------
+    def import_tasks(
+        self,
+        project_id: int,
+        items: list[dict[str, Any]],
+        default_overlap: int = 2,
+    ) -> int:
+        now_iso = _utc_now_iso()
+        inserted = 0
+        with self._conn() as conn:
+            for item in items:
+                payload = item.get("payload")
+                if payload is None:
+                    payload = {
+                        k: v
+                        for k, v in item.items()
+                        if k not in ("external_ref", "is_golden", "expected_label", "required_overlap")
+                    }
+                is_golden = int(bool(item.get("is_golden", False)))
+                expected_label = item.get("expected_label")
+                req_overlap = int(item.get("required_overlap") or default_overlap)
+                ext_ref = str(item.get("external_ref") or "").strip()
+
+                conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        project_id, external_ref, payload_json, is_golden,
+                        expected_label, required_overlap, status, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 'open', ?)
+                    """,
+                    (
+                        project_id,
+                        ext_ref,
+                        json.dumps(payload, ensure_ascii=False),
+                        is_golden,
+                        str(expected_label).strip() if expected_label is not None else None,
+                        max(1, req_overlap),
+                        now_iso,
+                    ),
+                )
+                inserted += 1
+        return inserted
+
+    def claim_next_task(
+        self, *, project_id: int, user_id: int, lease_minutes: int = 15
+    ) -> dict[str, Any] | None:
+        now = _utc_now()
+        now_iso = now.isoformat()
+        lease_until = (now + timedelta(minutes=lease_minutes)).isoformat()
+
+        with self._conn() as conn:
+            assigned = conn.execute(
+                "SELECT 1 FROM project_assignments WHERE project_id = ? AND user_id = ?",
+                (project_id, user_id),
+            ).fetchone()
+            if not assigned:
+                raise PermissionError("You are not assigned to this project")
+
+            conn.execute("DELETE FROM task_leases WHERE leased_until < ?", (now_iso,))
+
+            active_lease_row = conn.execute(
+                """
+                SELECT t.*
+                FROM tasks t
+                JOIN task_leases l ON l.task_id = t.id
+                WHERE t.project_id = ? AND l.user_id = ? AND t.status = 'open'
+                LIMIT 1
+                """,
+                (project_id, user_id),
+            ).fetchone()
+
+            row = active_lease_row or conn.execute(
+                """
+                SELECT t.*
+                FROM tasks t
+                WHERE t.project_id = ?
+                  AND t.status = 'open'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM annotations a WHERE a.task_id = t.id AND a.user_id = ?
+                  )
+                  AND (
+                      (SELECT COUNT(*) FROM annotations a WHERE a.task_id = t.id) +
+                      (SELECT COUNT(*) FROM task_leases l WHERE l.task_id = t.id AND l.user_id != ?)
+                  ) < t.required_overlap
+                ORDER BY t.is_golden DESC, t.id ASC
+                LIMIT 1
+                """,
+                (project_id, user_id, user_id),
+            ).fetchone()
+
+            if not row:
+                return None
+
+            conn.execute(
+                """
+                INSERT INTO task_leases (task_id, user_id, leased_until)
+                VALUES (?, ?, ?)
+                ON CONFLICT(task_id, user_id) DO UPDATE SET leased_until = excluded.leased_until
+                """,
+                (row["id"], user_id, lease_until),
+            )
+
+            task = dict(row)
+            task["payload"] = json.loads(task.pop("payload_json"))
+            task["is_golden"] = bool(task["is_golden"])
+            task.pop("expected_label", None)
+            task["leased_until"] = lease_until
+            return task
+
+    def submit_or_edit_annotation(
+        self,
+        *,
+        task_id: int,
+        user_id: int,
+        human_label: str,
+        notes: str = "",
+        time_spent_sec: int = 0,
+    ) -> dict[str, Any]:
+        clean_label = human_label.strip()
+        if not clean_label:
+            raise ValueError("Label cannot be empty")
+        now_iso = _utc_now_iso()
+
+        with self._conn() as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if not task:
+                raise ValueError("Task not found")
+
+            existing_ann = conn.execute(
+                "SELECT * FROM annotations WHERE task_id = ? AND user_id = ?",
+                (task_id, user_id),
+            ).fetchone()
+            if existing_ann and existing_ann["payout_status"] == "paid":
+                raise ValueError("Cannot edit an annotation that has already been paid")
+
+            proj = conn.execute(
+                "SELECT rate_per_task_inr FROM projects WHERE id = ?", (task["project_id"],)
+            ).fetchone()
+            rate_inr = float(proj["rate_per_task_inr"]) if proj else 0.0
+
+            is_golden = int(task["is_golden"])
+            golden_passed: int | None = None
+            payout_status = "pending"
+
+            if is_golden and task["expected_label"] is not None:
+                passed = clean_label == str(task["expected_label"]).strip()
+                golden_passed = 1 if passed else 0
+                payout_status = "approved" if passed else "rejected"
+
+            conn.execute(
+                """
+                INSERT INTO annotations (
+                    project_id, task_id, user_id, human_label, notes,
+                    time_spent_sec, is_golden, golden_passed, rate_inr,
+                    payout_status, submitted_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, user_id) DO UPDATE SET
+                    human_label = excluded.human_label,
+                    notes = excluded.notes,
+                    time_spent_sec = excluded.time_spent_sec,
+                    golden_passed = excluded.golden_passed,
+                    payout_status = excluded.payout_status,
+                    submitted_at = excluded.submitted_at
+                """,
+                (
+                    task["project_id"],
+                    task_id,
+                    user_id,
+                    clean_label,
+                    notes.strip(),
+                    max(0, int(time_spent_sec)),
+                    is_golden,
+                    golden_passed,
+                    rate_inr,
+                    payout_status,
+                    now_iso,
+                ),
+            )
+            conn.execute(
+                "DELETE FROM task_leases WHERE task_id = ? AND user_id = ?", (task_id, user_id)
+            )
+
+            # Re-evaluate consensus if task is not already manually adjudicated
+            if task["status"] != "adjudicated":
+                subs = conn.execute(
+                    "SELECT human_label FROM annotations WHERE task_id = ?", (task_id,)
+                ).fetchall()
+                if len(subs) >= int(task["required_overlap"]):
+                    labels = [s["human_label"] for s in subs]
+                    if len(set(labels)) == 1:
+                        conn.execute(
+                            "UPDATE tasks SET status = 'consensus', final_label = ? WHERE id = ?",
+                            (labels[0], task_id),
+                        )
+                        conn.execute(
+                            """
+                            UPDATE annotations SET payout_status = 'approved'
+                            WHERE task_id = ? AND payout_status = 'pending'
+                            """,
+                            (task_id,),
+                        )
+                    else:
+                        conn.execute("UPDATE tasks SET status = 'disputed' WHERE id = ?", (task_id,))
+                        conn.execute(
+                            """
+                            UPDATE annotations SET payout_status = 'pending'
+                            WHERE task_id = ? AND payout_status = 'approved' AND is_golden = 0
+                            """,
+                            (task_id,),
+                        )
+
+        return {"status": "saved", "task_id": task_id, "human_label": clean_label}
+
+    def list_disputed_tasks(self, project_id: int) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            tasks = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE project_id = ? AND status = 'disputed'
+                ORDER BY id ASC
+                """,
+                (project_id,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for t in tasks:
+                item = dict(t)
+                item["payload"] = json.loads(item.pop("payload_json", "{}") or "{}")
+                subs = conn.execute(
+                    """
+                    SELECT a.user_id, u.username, u.full_name, a.human_label, a.notes
+                    FROM annotations a
+                    JOIN users u ON u.id = a.user_id
+                    WHERE a.task_id = ?
+                    """,
+                    (t["id"],),
+                ).fetchall()
+                item["submissions"] = [dict(s) for s in subs]
+                out.append(item)
+            return out
+
+    def adjudicate_task(
+        self, *, project_id: int, task_id: int, final_label: str
+    ) -> dict[str, Any]:
+        clean_label = final_label.strip()
+        with self._conn() as conn:
+            task = conn.execute(
+                "SELECT * FROM tasks WHERE id = ? AND project_id = ?", (task_id, project_id)
+            ).fetchone()
+            if not task:
+                raise ValueError("Task not found in project")
+
+            conn.execute(
+                "UPDATE tasks SET status = 'adjudicated', final_label = ? WHERE id = ?",
+                (clean_label, task_id),
+            )
+            conn.execute(
+                """
+                UPDATE annotations
+                SET payout_status = CASE
+                    WHEN payout_status = 'paid' THEN 'paid'
+                    WHEN human_label = ? THEN 'approved'
+                    ELSE 'rejected'
+                END
+                WHERE task_id = ?
+                """,
+                (clean_label, task_id),
+            )
+        return {"status": "adjudicated", "task_id": task_id, "final_label": clean_label}
+
+    # -------------------- Metrics, Worker Portal & Payouts --------------------
+    def get_worker_dashboard(self, user_id: int) -> dict[str, Any]:
+        with self._conn() as conn:
+            projects = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT p.id, p.name, p.client_name, p.task_type, p.guidelines_md,
+                           p.labels_json, p.rate_per_task_inr, p.min_golden_accuracy_pct,
+                           (
+                               SELECT COUNT(*) FROM tasks t
+                               WHERE t.project_id = p.id AND t.status = 'open'
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM annotations a WHERE a.task_id = t.id AND a.user_id = ?
+                                 )
+                           ) AS remaining_tasks,
+                           (
+                               SELECT COUNT(*) FROM annotations a
+                               WHERE a.project_id = p.id AND a.user_id = ?
+                           ) AS completed_by_me
+                    FROM projects p
+                    JOIN project_assignments pa ON pa.project_id = p.id
+                    WHERE pa.user_id = ? AND p.active = 1
+                    ORDER BY p.id DESC
+                    """,
+                    (user_id, user_id, user_id),
+                ).fetchall()
+            ]
+            for p in projects:
+                p["labels"] = json.loads(p.pop("labels_json", "[]") or "[]")
+
+            summary = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_submitted,
+                    SUM(CASE WHEN payout_status = 'approved' THEN rate_inr ELSE 0 END) AS approved_unpaid_inr,
+                    SUM(CASE WHEN payout_status = 'pending' THEN rate_inr ELSE 0 END) AS pending_review_inr,
+                    SUM(CASE WHEN payout_status = 'paid' THEN rate_inr ELSE 0 END) AS paid_inr,
+                    SUM(CASE WHEN is_golden = 1 THEN 1 ELSE 0 END) AS golden_total,
+                    SUM(CASE WHEN is_golden = 1 AND golden_passed = 1 THEN 1 ELSE 0 END) AS golden_passed
+                FROM annotations
+                WHERE user_id = ?
+                """,
+                (user_id,),
+            ).fetchone()
+
+            recent = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT a.id, a.task_id, a.project_id, p.name AS project_name,
+                           p.labels_json, t.payload_json, a.human_label, a.notes,
+                           a.rate_inr, a.payout_status, a.submitted_at, t.status AS task_status
+                    FROM annotations a
+                    JOIN tasks t ON t.id = a.task_id
+                    JOIN projects p ON p.id = a.project_id
+                    WHERE a.user_id = ?
+                    ORDER BY a.id DESC
+                    LIMIT 30
+                    """,
+                    (user_id,),
+                ).fetchall()
+            ]
+            for r in recent:
+                r["payload"] = json.loads(r.pop("payload_json", "{}") or "{}")
+                r["labels"] = json.loads(r.pop("labels_json", "[]") or "[]")
+                r["editable"] = r["payout_status"] != "paid"
+
+            batches = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT pb.*, p.name AS project_name
+                    FROM payout_batches pb
+                    JOIN projects p ON p.id = pb.project_id
+                    WHERE pb.user_id = ?
+                    ORDER BY pb.id DESC
+                    """,
+                    (user_id,),
+                ).fetchall()
+            ]
+
+        s = dict(summary) if summary else {}
+        g_tot = int(s.get("golden_total") or 0)
+        g_pass = int(s.get("golden_passed") or 0)
+        golden_acc = round((g_pass / g_tot) * 100, 1) if g_tot > 0 else None
+
+        return {
+            "projects": projects,
+            "metrics": {
+                "total_submitted": int(s.get("total_submitted") or 0),
+                "approved_unpaid_inr": round(float(s.get("approved_unpaid_inr") or 0), 2),
+                "pending_review_inr": round(float(s.get("pending_review_inr") or 0), 2),
+                "paid_inr": round(float(s.get("paid_inr") or 0), 2),
+                "golden_accuracy_pct": golden_acc,
+                "golden_total": g_tot,
+            },
+            "recent_submissions": recent,
+            "payout_batches": batches,
+        }
+
+    def get_annotator_stats(self, project_id: int | None = None) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            if project_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        u.id AS user_id,
+                        u.username,
+                        u.full_name,
+                        u.upi_id,
+                        u.nda_signed,
+                        u.kyc_verified,
+                        COUNT(a.id) AS total_submitted,
+                        SUM(CASE WHEN a.is_golden = 1 THEN 1 ELSE 0 END) AS golden_total,
+                        SUM(CASE WHEN a.is_golden = 1 AND a.golden_passed = 1 THEN 1 ELSE 0 END) AS golden_passed,
+                        SUM(CASE WHEN a.payout_status != 'rejected' THEN a.rate_inr ELSE 0 END) AS total_earned_inr,
+                        SUM(CASE WHEN a.payout_status = 'approved' THEN a.rate_inr ELSE 0 END) AS unpaid_payout_inr,
+                        SUM(CASE WHEN a.payout_status = 'paid' THEN a.rate_inr ELSE 0 END) AS paid_payout_inr
+                    FROM users u
+                    LEFT JOIN annotations a ON a.user_id = u.id AND a.project_id = ?
+                    WHERE u.role = 'annotator'
+                    GROUP BY u.id
+                    ORDER BY u.id ASC
+                    """,
+                    (project_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        u.id AS user_id,
+                        u.username,
+                        u.full_name,
+                        u.upi_id,
+                        u.nda_signed,
+                        u.kyc_verified,
+                        COUNT(a.id) AS total_submitted,
+                        SUM(CASE WHEN a.is_golden = 1 THEN 1 ELSE 0 END) AS golden_total,
+                        SUM(CASE WHEN a.is_golden = 1 AND a.golden_passed = 1 THEN 1 ELSE 0 END) AS golden_passed,
+                        SUM(CASE WHEN a.payout_status != 'rejected' THEN a.rate_inr ELSE 0 END) AS total_earned_inr,
+                        SUM(CASE WHEN a.payout_status = 'approved' THEN a.rate_inr ELSE 0 END) AS unpaid_payout_inr,
+                        SUM(CASE WHEN a.payout_status = 'paid' THEN a.rate_inr ELSE 0 END) AS paid_payout_inr
+                    FROM users u
+                    LEFT JOIN annotations a ON a.user_id = u.id
+                    WHERE u.role = 'annotator'
+                    GROUP BY u.id
+                    ORDER BY u.id ASC
+                    """
+                ).fetchall()
+
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                g_tot = int(d.pop("golden_total") or 0)
+                g_pass = int(d.pop("golden_passed") or 0)
+                d["golden_accuracy_pct"] = (
+                    round((g_pass / g_tot) * 100, 1) if g_tot > 0 else None
+                )
+                d["total_earned_inr"] = round(float(d.get("total_earned_inr") or 0), 2)
+                d["unpaid_payout_inr"] = round(float(d.get("unpaid_payout_inr") or 0), 2)
+                d["paid_payout_inr"] = round(float(d.get("paid_payout_inr") or 0), 2)
+                d["nda_signed"] = bool(d["nda_signed"])
+                d["kyc_verified"] = bool(d["kyc_verified"])
+                out.append(d)
+            return out
+
+    def get_unpaid_payouts(self, project_id: int | None = None) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            if project_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        a.project_id,
+                        u.id AS user_id,
+                        u.username,
+                        u.full_name,
+                        u.upi_id,
+                        COUNT(a.id) AS unpaid_tasks,
+                        SUM(a.rate_inr) AS unpaid_inr
+                    FROM annotations a
+                    JOIN users u ON u.id = a.user_id
+                    WHERE a.payout_status = 'approved' AND a.project_id = ?
+                    GROUP BY a.project_id, u.id
+                    ORDER BY unpaid_inr DESC
+                    """,
+                    (project_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        a.project_id,
+                        u.id AS user_id,
+                        u.username,
+                        u.full_name,
+                        u.upi_id,
+                        COUNT(a.id) AS unpaid_tasks,
+                        SUM(a.rate_inr) AS unpaid_inr
+                    FROM annotations a
+                    JOIN users u ON u.id = a.user_id
+                    WHERE a.payout_status = 'approved'
+                    GROUP BY a.project_id, u.id
+                    ORDER BY unpaid_inr DESC
+                    """
+                ).fetchall()
+            return [
+                {**dict(r), "unpaid_inr": round(float(r["unpaid_inr"] or 0), 2)}
+                for r in rows
+            ]
+
+    def settle_payout(
+        self,
+        *,
+        project_id: int,
+        user_id: int,
+        payment_ref: str,
+        settled_by: str,
+        tds_rate_pct: float = 0.0,
+    ) -> dict[str, Any]:
+        if not payment_ref.strip():
+            raise ValueError("Payment reference / UTR is required")
+        now_iso = _utc_now_iso()
+
+        with self._conn() as conn:
+            user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not user:
+                raise ValueError("Annotator user not found")
+
+            rows = conn.execute(
+                """
+                SELECT id, rate_inr FROM annotations
+                WHERE project_id = ? AND user_id = ? AND payout_status = 'approved'
+                """,
+                (project_id, user_id),
+            ).fetchall()
+            if not rows:
+                raise ValueError("No approved unpaid annotations found for settlement")
+
+            gross = round(sum(float(r["rate_inr"] or 0) for r in rows), 2)
+            tds = round(gross * (max(0.0, float(tds_rate_pct)) / 100.0), 2)
+            net = round(max(0.0, gross - tds), 2)
+
+            cur = conn.execute(
+                """
+                INSERT INTO payout_batches (
+                    project_id, user_id, task_count, gross_inr, tds_inr, net_inr,
+                    upi_id_snapshot, payment_ref, settled_by, settled_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    project_id,
+                    user_id,
+                    len(rows),
+                    gross,
+                    tds,
+                    net,
+                    user["upi_id"] or "",
+                    payment_ref.strip(),
+                    settled_by,
+                    now_iso,
+                ),
+            )
+            batch_id = int(cur.lastrowid)
+            ids = [int(r["id"]) for r in rows]
+            placeholders = ",".join("?" for _ in ids)
+            conn.execute(
+                f"""
+                UPDATE annotations
+                SET payout_status = 'paid', payout_batch_id = ?
+                WHERE id IN ({placeholders})
+                """,
+                [batch_id, *ids],
+            )
+
+        return {
+            "status": "settled",
+            "batch_id": batch_id,
+            "project_id": project_id,
+            "user_id": user_id,
+            "task_count": len(rows),
+            "gross_inr": gross,
+            "tds_inr": tds,
+            "net_inr": net,
+            "payment_ref": payment_ref.strip(),
+        }
+
+    def list_payout_batches(self, project_id: int | None = None) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            if project_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT pb.*, u.username, u.full_name
+                    FROM payout_batches pb
+                    JOIN users u ON u.id = pb.user_id
+                    WHERE pb.project_id = ?
+                    ORDER BY pb.id DESC
+                    """,
+                    (project_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT pb.*, u.username, u.full_name
+                    FROM payout_batches pb
+                    JOIN users u ON u.id = pb.user_id
+                    ORDER BY pb.id DESC
+                    """
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def fetch_deliverable_records(self, project_id: int) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    t.id AS task_id,
+                    t.external_ref,
+                    t.payload_json,
+                    t.final_label AS label,
+                    t.status AS task_status,
+                    MAX(a.submitted_at) AS submitted_at
+                FROM tasks t
+                LEFT JOIN annotations a ON a.task_id = t.id
+                WHERE t.project_id = ?
+                  AND t.status IN ('consensus', 'adjudicated')
+                  AND t.final_label IS NOT NULL
+                GROUP BY t.id
+                ORDER BY t.id ASC
+                """,
+                (project_id,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                payload = json.loads(item.pop("payload_json", "{}") or "{}")
+                item["payload"] = payload
+                item["text"] = payload.get("text") or payload.get("prompt") or ""
+                out.append(item)
+            return out
