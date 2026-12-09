@@ -22,6 +22,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState(() => getApiConfig().user);
   const [activeTab, setActiveTab] = useState('overview');
   const [projectId, setProjectId] = useState(1);
+  const [newProjectTrigger, setNewProjectTrigger] = useState(0);
   const [statusBanner, setStatusBanner] = useState(null);
   const [loading, setLoading] = useState(false);
   const [serverStatus, setServerStatus] = useState(null);
@@ -89,13 +90,25 @@ export default function App() {
     setStatusBanner(null);
   }, [clearBannerTimer]);
 
+  const handleStartNewProject = useCallback(() => {
+    setActiveTab('projects');
+    setNewProjectTrigger((prev) => prev + 1);
+  }, []);
+
   const loadOverviewAndQa = useCallback(async () => {
     const [projRes, statsRes, adjRes] = await Promise.all([
       apiRequest('/projects').catch(() => ({ projects: [] })),
       apiRequest('/stats', { params: { project_id: projectId } }).catch(() => ({ annotators: [] })),
       apiRequest('/qa/adjudication', { params: { project_id: projectId } }).catch(() => ({ tasks: [] })),
     ]);
-    setProjects(projRes.projects || []);
+    const loadedProjects = projRes.projects || [];
+    setProjects(loadedProjects);
+    if (
+      loadedProjects.length > 0 &&
+      !loadedProjects.some((p) => Number(p.id) === Number(projectId))
+    ) {
+      setProjectId(Number(loadedProjects[0].id));
+    }
     setStats(statsRes.annotators || []);
     setAdjudicationTasks(adjRes.tasks || []);
     setKappaInfo(null);
@@ -106,17 +119,25 @@ export default function App() {
       apiRequest('/projects').catch(() => ({ projects: [] })),
       apiRequest('/annotators').catch(() => ({ annotators: [] })),
     ]);
-    setProjects(projRes.projects || []);
+    const loadedProjects = projRes.projects || [];
+    setProjects(loadedProjects);
+    if (
+      loadedProjects.length > 0 &&
+      !loadedProjects.some((p) => Number(p.id) === Number(projectId))
+    ) {
+      setProjectId(Number(loadedProjects[0].id));
+    }
     setWorkspacesData({
       workspaces: ['assam_intent_p3', 'default'],
       users: (annRes.annotators || []).map((a) => ({
         id: a.id,
         username: a.username,
+        full_name: a.full_name,
         role: a.role || 'annotator',
         workspaces: [],
       })),
     });
-  }, []);
+  }, [projectId]);
 
   const loadAnnotators = useCallback(async () => {
     const res = await apiRequest('/annotators');
@@ -281,10 +302,6 @@ export default function App() {
             window.history.pushState({}, '', '/studio');
             setRouteMode('studio');
           }}
-          onBackToOps={() => {
-            window.history.pushState({}, '', '/');
-            setRouteMode('ops');
-          }}
         />
       );
     }
@@ -335,6 +352,8 @@ export default function App() {
         setActiveTab={setActiveTab}
         projectId={projectId}
         setProjectId={setProjectId}
+        projects={projects}
+        onNewProject={handleStartNewProject}
         serverStatus={serverStatus}
         onRefresh={refreshAllData}
         loading={loading}
@@ -385,6 +404,7 @@ export default function App() {
             setProjectId={setProjectId}
             projects={projects}
             workspacesData={workspacesData}
+            newProjectTrigger={newProjectTrigger}
             onRefreshProjects={loadProjectsAndArgilla}
             onRefreshOverview={loadOverviewAndQa}
             notify={notify}

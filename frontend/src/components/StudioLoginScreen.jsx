@@ -1,10 +1,9 @@
 import { useState } from 'react';
-import { Headphones, Lock, Server, User } from 'lucide-react';
+import { Headphones, Lock, User } from 'lucide-react';
 import { apiRequest, getApiConfig, setAuthSession } from '../api/client';
 
-export default function StudioLoginScreen({ onLoginSuccess, onBackToOps }) {
-    const initial = getApiConfig();
-    const [baseUrl, setBaseUrl] = useState(initial.baseUrl);
+export default function StudioLoginScreen({ onLoginSuccess }) {
+    const apiBaseUrl = getApiConfig().baseUrl;
     const [username, setUsername] = useState('');
     const [password, setPassword] = useState('');
     const [submitting, setSubmitting] = useState(false);
@@ -15,21 +14,20 @@ export default function StudioLoginScreen({ onLoginSuccess, onBackToOps }) {
         setError('');
         setSubmitting(true);
         try {
-            const cleanUrl = baseUrl.trim();
-            setAuthSession({ baseUrl: cleanUrl, token: '', user: null });
+            setAuthSession({ baseUrl: apiBaseUrl, token: '', user: null });
             const res = await apiRequest('/auth/login', {
                 method: 'POST',
-                body: { username: username.trim(), password },
+                body: { username: username.trim(), password, portal: 'studio' },
             });
 
             if (res.user?.role !== 'annotator') {
-                clearAuthSessionLikeReject();
-                setError('This login screen is for Annotator Studio accounts only. Use the Internal Ops login for staff.');
+                setAuthSession({ baseUrl: apiBaseUrl, token: '', user: null });
+                setError('This login screen is for Annotator Studio accounts only.');
                 return;
             }
 
             setAuthSession({
-                baseUrl: cleanUrl,
+                baseUrl: apiBaseUrl,
                 token: res.access_token,
                 user: res.user,
             });
@@ -40,10 +38,6 @@ export default function StudioLoginScreen({ onLoginSuccess, onBackToOps }) {
             setSubmitting(false);
         }
     };
-
-    function clearAuthSessionLikeReject() {
-        setAuthSession({ baseUrl: baseUrl.trim(), token: '', user: null });
-    }
 
     return (
         <div className="min-h-screen bg-[#faf7f2] text-[#1c1917] flex items-center justify-center px-4">
@@ -95,19 +89,6 @@ export default function StudioLoginScreen({ onLoginSuccess, onBackToOps }) {
                         </div>
                     </div>
 
-                    <div className="space-y-1.5">
-                        <label className="text-xs font-medium text-stone-700">Backend API URL</label>
-                        <div className="relative flex items-center">
-                            <Server className="w-4 h-4 text-stone-400 left-3.5 absolute" />
-                            <input
-                                required
-                                value={baseUrl}
-                                onChange={(e) => setBaseUrl(e.target.value)}
-                                className="w-full bg-stone-50 border border-stone-200 rounded-xl pl-10 pr-3.5 py-2.5 text-xs font-mono text-stone-600 focus:outline-none focus:border-emerald-600"
-                            />
-                        </div>
-                    </div>
-
                     <button
                         type="submit"
                         disabled={submitting}
@@ -117,15 +98,8 @@ export default function StudioLoginScreen({ onLoginSuccess, onBackToOps }) {
                     </button>
                 </form>
 
-                <div className="pt-2 border-t border-stone-100 flex items-center justify-between text-[11px] text-stone-500">
-                    <span>First time here? Use your issued temp password.</span>
-                    <button
-                        type="button"
-                        onClick={onBackToOps}
-                        className="text-stone-700 hover:text-stone-900 underline cursor-pointer"
-                    >
-                        Staff Login
-                    </button>
+                <div className="pt-2 border-t border-stone-100 text-[11px] text-stone-500">
+                    First time here? Use your issued temporary password.
                 </div>
             </div>
         </div>

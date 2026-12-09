@@ -1,7 +1,18 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Upload } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Plus, RotateCcw, Upload } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import MultiSelectDropdown from './MultiSelectDropdown';
+
+const INITIAL_PROJECT_FORM = {
+    name: '',
+    client_name: '',
+    task_type: 'classification',
+    labels_csv: 'Positive, Neutral, Negative',
+    guidelines_md: '',
+    rate_per_task_inr: 4.5,
+    min_golden_accuracy_pct: 85,
+    overlap_count: 2,
+};
 
 export default function ProjectsArgillaTab({
     canManageProjects = true,
@@ -9,24 +20,27 @@ export default function ProjectsArgillaTab({
     setProjectId,
     projects,
     workspacesData,
+    newProjectTrigger = 0,
     onRefreshProjects,
     onRefreshOverview,
     notify,
 }) {
-    const [newProject, setNewProject] = useState({
-        name: '',
-        client_name: '',
-        task_type: 'classification',
-        labels_csv: 'Positive, Neutral, Negative',
-        guidelines_md: '',
-        rate_per_task_inr: 4.5,
-        min_golden_accuracy_pct: 85,
-        overlap_count: 2,
-    });
-
+    const [newProject, setNewProject] = useState(INITIAL_PROJECT_FORM);
     const [assignedWorkers, setAssignedWorkers] = useState([]);
     const [selectedUserIds, setSelectedUserIds] = useState([]);
     const [jsonlInput, setJsonlInput] = useState('');
+
+    const resetProjectForm = useCallback(() => {
+        setNewProject(INITIAL_PROJECT_FORM);
+        setSelectedUserIds([]);
+        setJsonlInput('');
+    }, []);
+
+    useEffect(() => {
+        if (newProjectTrigger > 0) {
+            resetProjectForm();
+        }
+    }, [newProjectTrigger, resetProjectForm]);
 
     const activeProject = useMemo(
         () => projects.find((p) => Number(p.id) === Number(projectId)) || null,
@@ -79,12 +93,7 @@ export default function ProjectsArgillaTab({
             const created = res.project;
             notify('success', `Created project #${created.id} (${created.name}).`);
             setProjectId(created.id);
-            setNewProject({
-                ...newProject,
-                name: '',
-                client_name: '',
-                guidelines_md: '',
-            });
+            resetProjectForm();
             await onRefreshProjects();
         } catch (err) {
             notify('error', err.message);
@@ -167,7 +176,18 @@ export default function ProjectsArgillaTab({
                 onSubmit={handleCreateProject}
                 className="lg:col-span-5 bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3"
             >
-                <h2 className="text-base font-medium text-white">Create Annotation Project</h2>
+                <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-base font-medium text-white">Create Annotation Project</h2>
+                    <button
+                        type="button"
+                        onClick={resetProjectForm}
+                        className="inline-flex items-center gap-1 text-[11px] text-[#8e92a4] hover:text-white cursor-pointer"
+                    >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Reset</span>
+                    </button>
+                </div>
+
                 <input
                     required
                     placeholder="Project name (e.g. Assamese Intent Batch 1)"
@@ -264,7 +284,17 @@ export default function ProjectsArgillaTab({
                 </button>
 
                 <div className="pt-3 border-t border-white/[0.06] space-y-2">
-                    <div className="text-xs text-[#8e92a4]">Projects ({projects.length}) — click to select</div>
+                    <div className="flex items-center justify-between text-xs text-[#8e92a4]">
+                        <span>Projects ({projects.length}) — click to select</span>
+                        <button
+                            type="button"
+                            onClick={resetProjectForm}
+                            className="inline-flex items-center gap-1 text-[11px] text-blue-300 hover:text-blue-200 cursor-pointer"
+                        >
+                            <Plus className="w-3 h-3" />
+                            <span>New</span>
+                        </button>
+                    </div>
                     {projects.map((p) => (
                         <div
                             key={p.id}
@@ -296,6 +326,7 @@ export default function ProjectsArgillaTab({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                         <h2 className="text-base font-medium text-white">
                             Assign Annotators to Project #{projectId}
+                            {activeProject ? ` · ${activeProject.name}` : ''}
                         </h2>
                         {activeProject && (
                             <span className="text-[11px] text-[#8e92a4]">

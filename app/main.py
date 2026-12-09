@@ -51,6 +51,7 @@ DEFAULT_PII_PATTERNS: list[dict[str, str]] = [
 class LoginRequest(BaseModel):
     username: str
     password: str
+    portal: str | None = None
 
 
 class CreateUserRequest(BaseModel):
@@ -384,11 +385,24 @@ def login(req: LoginRequest) -> dict[str, Any]:
 
     clean_user = repo.get_user_by_id(int(user["id"]))
     assert clean_user is not None
-    token = create_session_token(clean_user["username"], clean_user["role"])
+    role = clean_user["role"]
+
+    if req.portal == "ops" and role not in ("owner", "admin"):
+        raise HTTPException(
+            status_code=403,
+            detail="Annotator accounts cannot sign in to the Admin Console. Use /studio instead.",
+        )
+    if req.portal == "studio" and role != "annotator":
+        raise HTTPException(
+            status_code=403,
+            detail="Staff accounts cannot sign in to Annotator Studio. Use the Admin Console.",
+        )
+
+    token = create_session_token(clean_user["username"], role)
     repo.log_audit(
         event_type="user_login",
         actor=clean_user["username"],
-        details={"role": clean_user["role"]},
+        details={"role": role, "portal": req.portal or "unspecified"},
     )
     return {"access_token": token, "user": clean_user}
 
