@@ -1,7 +1,0 @@
-api.{$DOMAIN} {
-    reverse_proxy api:8000
-}
-
-annotate.{$DOMAIN} {
-    reverse_proxy argilla:6900
-}
