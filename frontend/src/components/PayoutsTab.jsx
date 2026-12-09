@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { Download, Lock, Search } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, Download, Lock, Search, X } from 'lucide-react';
 import { apiRequest } from '../api/client';
 
 function escapeCsvField(value) {
@@ -18,20 +18,66 @@ export default function PayoutsTab({
     onRefreshPayouts,
     notify,
 }) {
-    const [settleForm, setSettleForm] = useState({
-        user_id: '',
-        payment_ref: '',
-        tds_rate_pct: 0,
-    });
     const [batchSearch, setBatchSearch] = useState('');
+    const [submittingSettle, setSubmittingSettle] = useState(false);
 
-    const selectedUnpaidRow = unpaidPayouts.find(
-        (u) => String(u.user_id) === String(settleForm.user_id).trim()
+    // Modal state for settling directly from a row in Unpaid Balances
+    const [settleTarget, setSettleTarget] = useState(null);
+    const [amountInput, setAmountInput] = useState('');
+    const [tdsRatePct, setTdsRatePct] = useState(0);
+    const [paymentRef, setPaymentRef] = useState('');
+
+    const openSettleModal = (row) => {
+        if (!canSettle) {
+            notify('error', 'Owner or payout settlement permission is required.');
+            return;
+        }
+        const defaultGross = Number(row.unpaid_inr || 0);
+        setSettleTarget(row);
+        setAmountInput(defaultGross.toFixed(2));
+        setTdsRatePct(0);
+        setPaymentRef('');
+    };
+
+    const closeSettleModal = () => {
+        if (submittingSettle) return;
+        setSettleTarget(null);
+        setAmountInput('');
+        setTdsRatePct(0);
+        setPaymentRef('');
+    };
+
+    useEffect(() => {
+        if (!settleTarget) return;
+        const onKeyDown = (e) => {
+            if (e.key === 'Escape') {
+                closeSettleModal();
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    });
+
+    const parsedGross = useMemo(() => {
+        const val = Number(amountInput);
+        return Number.isFinite(val) && val > 0 ? val : 0;
+    }, [amountInput]);
+
+    const parsedTdsPct = useMemo(() => {
+        const val = Number(tdsRatePct);
+        if (!Number.isFinite(val)) return 0;
+        return Math.max(0, Math.min(val, 100));
+    }, [tdsRatePct]);
+
+    const tdsAmount = useMemo(
+        () => Number(((parsedGross * parsedTdsPct) / 100).toFixed(2)),
+        [parsedGross, parsedTdsPct]
     );
-    const previewGross = selectedUnpaidRow ? Number(selectedUnpaidRow.unpaid_inr || 0) : 0;
-    const previewTdsPct = Math.max(0, Math.min(Number(settleForm.tds_rate_pct || 0), 100));
-    const previewTdsAmt = Number(((previewGross * previewTdsPct) / 100).toFixed(2));
-    const previewNetAmt = Number((previewGross - previewTdsAmt).toFixed(2));
+
+    const netPayable = useMemo(
+        () => Number(Math.max(0, parsedGross - tdsAmount).toFixed(2)),
+        [parsedGross, tdsAmount]
+    );
 
     const filteredBatches = useMemo(() => {
         const q = batchSearch.trim().toLowerCase();
@@ -50,33 +96,58 @@ export default function PayoutsTab({
         );
     }, [payoutBatches, batchSearch]);
 
-    const handleSettlePayout = async (e) => {
+    const handleConfirmSettle = async (e) => {
         e.preventDefault();
+        if (!settleTarget) return;
         if (!canSettle) {
             notify('error', 'Owner or payout settlement permission is required.');
             return;
         }
+        if (parsedGross <= 0) {
+            notify('error', 'Enter a valid payout amount greater than ₹0.');
+            return;
+        }
+        if (!paymentRef.trim()) {
+            notify('error', 'Enter the UPI UTR / payment reference.');
+            return;
+        }
+
+        setSubmittingSettle(true);
         try {
+            const payload = {
+                project_id: Number(settleTarget.project_id ?? projectId),
+                user_id: Number(settleTarget.user_id),
+                payment_ref: paymentRef.trim(),
+                tds_rate_pct: parsedTdsPct,
+                amount_inr: parsedGross,
+            };
+
             const res = await apiRequest('/payouts/settle', {
                 method: 'POST',
-                body: {
-                    project_id: Number(projectId),
-                    user_id: Number(settleForm.user_id),
-                    payment_ref: settleForm.payment_ref.trim(),
-                    tds_rate_pct: Number(settleForm.tds_rate_pct || 0),
-                },
+                body: payload,
             });
+
             if (res.status === 'settled') {
                 notify(
                     'success',
-                    `Batch #${res.batch_id} settled — Gross ₹${res.gross_inr}, TDS ₹${res.tds_inr}, Net ₹${res.net_inr}.`
+                    `Batch #${res.batch_id} settled for @${settleTarget.username} — Gross ₹${Number(
+                        res.gross_inr ?? parsedGross
+                    ).toFixed(2)}, TDS ₹${Number(res.tds_inr ?? tdsAmount).toFixed(2)}, Net ₹${Number(
+                        res.net_inr ?? netPayable
+                    ).toFixed(2)}.`
                 );
             } else {
                 notify('error', `Settlement returned: ${res.status}`);
             }
-            setSettleForm({ user_id: '', payment_ref: '', tds_rate_pct: 0 });
+
+            setSubmittingSettle(false);
+            setSettleTarget(null);
+            setAmountInput('');
+            setTdsRatePct(0);
+            setPaymentRef('');
             await onRefreshPayouts();
         } catch (err) {
+            setSubmittingSettle(false);
             notify('error', err.message);
         }
     };
@@ -134,77 +205,158 @@ export default function PayoutsTab({
         notify('success', `Exported ${filteredBatches.length} payout batch rows to CSV.`);
     };
 
+    const defaultRowAmount = settleTarget ? Number(settleTarget.unpaid_inr || 0) : 0;
+
     return (
         <div className="space-y-5">
-            {canSettle ? (
-                <form
-                    onSubmit={handleSettlePayout}
-                    className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-4"
+            {/* Quick Settlement Popup Card */}
+            {settleTarget && canSettle && (
+                <div
+                    className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+                    onClick={closeSettleModal}
                 >
-                    <h2 className="text-base font-medium text-white">
-                        Settle UPI Payout with Persisted TDS (Project #{projectId})
-                    </h2>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                        <input
-                            required
-                            type="number"
-                            min="1"
-                            placeholder="Annotator User ID (e.g. 2)"
-                            value={settleForm.user_id}
-                            onChange={(e) =>
-                                setSettleForm({ ...settleForm, user_id: e.target.value })
-                            }
-                            className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs font-mono text-white"
-                        />
-                        <input
-                            required
-                            placeholder="UPI UTR / Payment Ref"
-                            value={settleForm.payment_ref}
-                            onChange={(e) => setSettleForm({ ...settleForm, payment_ref: e.target.value })}
-                            className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
-                        />
-                        <select
-                            value={settleForm.tds_rate_pct}
-                            onChange={(e) =>
-                                setSettleForm({ ...settleForm, tds_rate_pct: Number(e.target.value) })
-                            }
-                            className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs text-white"
-                        >
-                            <option value={0}>TDS 0%</option>
-                            <option value={1}>TDS 1%</option>
-                            <option value={2}>TDS 2% (194C)</option>
-                            <option value={10}>TDS 10% (194J)</option>
-                        </select>
-                        <button
-                            type="submit"
-                            className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-xl px-4 py-2.5 text-xs cursor-pointer transition"
-                        >
-                            Settle Payout
-                        </button>
-                    </div>
+                    <form
+                        onSubmit={handleConfirmSettle}
+                        onClick={(e) => e.stopPropagation()}
+                        className="w-full max-w-md bg-[#161821] border border-white/[0.1] rounded-3xl p-5 sm:p-6 shadow-2xl space-y-4 text-white"
+                    >
+                        <div className="flex items-start justify-between gap-3">
+                            <div>
+                                <h3 className="text-base font-semibold text-white">
+                                    Settle Payout · {settleTarget.full_name || settleTarget.username}
+                                </h3>
+                                <p className="text-[11px] font-mono text-[#8e92a4] mt-0.5">
+                                    @{settleTarget.username} · ID #{settleTarget.user_id} ·{' '}
+                                    {settleTarget.upi_id || 'No UPI ID'}
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={closeSettleModal}
+                                className="p-1.5 rounded-xl text-[#8e92a4] hover:text-white hover:bg-white/[0.06] cursor-pointer"
+                            >
+                                <X className="w-4 h-4" />
+                            </button>
+                        </div>
 
-                    {selectedUnpaidRow && (
-                        <div className="bg-[#1e212e] rounded-2xl px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-4 sm:gap-6">
-                            <div className="flex flex-wrap gap-4 sm:gap-6">
-                                <span>
-                                    Gross: <strong className="text-white">₹{previewGross.toFixed(2)}</strong>
-                                </span>
-                                <span>
-                                    TDS ({previewTdsPct}%):{' '}
-                                    <strong className="text-rose-300">-₹{previewTdsAmt.toFixed(2)}</strong>
-                                </span>
-                                <span>
-                                    Net Payable:{' '}
-                                    <strong className="text-emerald-400">₹{previewNetAmt.toFixed(2)}</strong>
+                        <div className="space-y-3">
+                            <div>
+                                <div className="flex items-center justify-between text-[11px] text-[#8e92a4] mb-1">
+                                    <label>Payout Amount (₹)</label>
+                                    <button
+                                        type="button"
+                                        onClick={() => setAmountInput(defaultRowAmount.toFixed(2))}
+                                        className="text-blue-300 hover:text-blue-200 cursor-pointer"
+                                    >
+                                        Reset to ₹{defaultRowAmount.toFixed(2)}
+                                    </button>
+                                </div>
+                                <input
+                                    required
+                                    type="number"
+                                    step="0.01"
+                                    min="0.01"
+                                    value={amountInput}
+                                    onChange={(e) => setAmountInput(e.target.value)}
+                                    className="w-full bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs font-mono text-white"
+                                />
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                <div>
+                                    <label className="block text-[11px] text-[#8e92a4] mb-1">
+                                        TDS % (default 0%)
+                                    </label>
+                                    <input
+                                        type="number"
+                                        step="0.1"
+                                        min="0"
+                                        max="100"
+                                        value={tdsRatePct}
+                                        onChange={(e) => setTdsRatePct(e.target.value)}
+                                        className="w-full bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs font-mono text-white"
+                                    />
+                                </div>
+                                <div>
+                                    <label className="block text-[11px] text-[#8e92a4] mb-1">
+                                        Quick TDS Presets
+                                    </label>
+                                    <div className="flex items-center gap-1.5">
+                                        {[0, 1, 2, 10].map((preset) => (
+                                            <button
+                                                key={preset}
+                                                type="button"
+                                                onClick={() => setTdsRatePct(preset)}
+                                                className={`flex-1 py-2.5 rounded-xl text-[11px] font-mono cursor-pointer transition ${parsedTdsPct === preset
+                                                    ? 'bg-emerald-600 text-white font-semibold'
+                                                    : 'bg-[#0e1016] text-[#c5c9d6] border border-white/[0.08] hover:border-white/[0.2]'
+                                                    }`}
+                                            >
+                                                {preset}%
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div>
+                                <label className="block text-[11px] text-[#8e92a4] mb-1">
+                                    UPI UTR / Payment Reference
+                                </label>
+                                <input
+                                    required
+                                    placeholder="e.g. UTR434219881201"
+                                    value={paymentRef}
+                                    onChange={(e) => setPaymentRef(e.target.value)}
+                                    className="w-full bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2.5 text-xs font-mono text-white"
+                                />
+                            </div>
+                        </div>
+
+                        <div className="bg-[#1e212e] rounded-2xl px-4 py-3 text-xs space-y-1.5">
+                            <div className="flex items-center justify-between">
+                                <span className="text-[#8e92a4]">Gross Amount</span>
+                                <span className="font-mono font-semibold text-white">
+                                    ₹{parsedGross.toFixed(2)}
                                 </span>
                             </div>
-                            <span className="text-[11px] font-mono text-[#8e92a4]">
-                                UPI: {selectedUnpaidRow.upi_id || 'Not set'}
-                            </span>
+                            <div className="flex items-center justify-between">
+                                <span className="text-[#8e92a4]">TDS ({parsedTdsPct}%)</span>
+                                <span className="font-mono text-rose-300">
+                                    -₹{tdsAmount.toFixed(2)}
+                                </span>
+                            </div>
+                            <div className="flex items-center justify-between pt-1.5 border-t border-white/[0.08]">
+                                <span className="font-medium text-white">Net Payable</span>
+                                <span className="font-mono font-bold text-emerald-400">
+                                    ₹{netPayable.toFixed(2)}
+                                </span>
+                            </div>
                         </div>
-                    )}
-                </form>
-            ) : (
+
+                        <div className="flex items-center justify-end gap-2.5 pt-1">
+                            <button
+                                type="button"
+                                disabled={submittingSettle}
+                                onClick={closeSettleModal}
+                                className="px-4 py-2 rounded-xl bg-[#252836] hover:bg-[#313547] disabled:opacity-50 text-xs font-medium text-[#c5c9d6] cursor-pointer"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="submit"
+                                disabled={submittingSettle}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white cursor-pointer"
+                            >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>{submittingSettle ? 'Settling...' : 'Confirm Settlement'}</span>
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            )}
+
+            {!canSettle && (
                 <div className="bg-[#161821] border border-amber-500/20 rounded-[24px] p-4 sm:px-5 flex items-center gap-3 text-xs text-amber-300">
                     <Lock className="w-4 h-4 shrink-0" />
                     <span>
@@ -217,60 +369,48 @@ export default function PayoutsTab({
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-5">
                 <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3">
-                    <h2 className="text-base font-medium text-white">
-                        Unpaid Balances ({unpaidPayouts.length})
-                    </h2>
-                    {unpaidPayouts.map((u) => {
-                        const isSelected =
-                            canSettle && String(u.user_id) === String(settleForm.user_id).trim();
+                    <div className="flex items-center justify-between gap-2">
+                        <h2 className="text-base font-medium text-white">
+                            Unpaid Balances ({unpaidPayouts.length})
+                        </h2>
+                        <span className="text-[11px] text-[#8e92a4]">Default TDS: 0%</span>
+                    </div>
 
-                        return (
-                            <div
-                                key={`${u.project_id}-${u.user_id}`}
-                                onClick={() => {
-                                    if (canSettle) {
-                                        setSettleForm((prev) => ({ ...prev, user_id: String(u.user_id) }));
-                                    }
-                                }}
-                                className={`rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs transition border ${canSettle ? 'cursor-pointer' : ''
-                                    } ${isSelected
-                                        ? 'bg-[#23283b] border-blue-500/50'
-                                        : 'bg-[#1e212e] hover:bg-[#242838] border-transparent'
-                                    }`}
-                            >
-                                <div className="min-w-0 space-y-1">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                        <span className="font-semibold text-white truncate">
-                                            {u.full_name} (@{u.username})
-                                        </span>
-                                        <span className="text-[10px] font-mono text-[#8e92a4]">
-                                            ID #{u.user_id}
-                                        </span>
-                                    </div>
-                                    <div className="text-[11px] text-[#8e92a4] font-mono truncate">
-                                        {u.upi_id || 'No UPI ID'} · {u.unpaid_tasks} tasks
-                                    </div>
-                                </div>
-                                <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
-                                    <span className="font-semibold text-amber-300">
-                                        ₹{Number(u.unpaid_inr || 0).toFixed(2)}
+                    {unpaidPayouts.map((u) => (
+                        <div
+                            key={`${u.project_id}-${u.user_id}`}
+                            className="rounded-2xl bg-[#1e212e] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+                        >
+                            <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-semibold text-white truncate">
+                                        {u.full_name} (@{u.username})
                                     </span>
-                                    {canSettle && (
-                                        <button
-                                            type="button"
-                                            onClick={(e) => {
-                                                e.stopPropagation();
-                                                setSettleForm((prev) => ({ ...prev, user_id: String(u.user_id) }));
-                                            }}
-                                            className="bg-[#2563eb] hover:bg-blue-500 text-white px-3.5 py-1.5 rounded-xl text-xs cursor-pointer"
-                                        >
-                                            Select
-                                        </button>
-                                    )}
+                                    <span className="text-[10px] font-mono text-[#8e92a4]">
+                                        ID #{u.user_id}
+                                    </span>
+                                </div>
+                                <div className="text-[11px] text-[#8e92a4] font-mono truncate">
+                                    {u.upi_id || 'No UPI ID'} · {u.unpaid_tasks} tasks
                                 </div>
                             </div>
-                        );
-                    })}
+                            <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
+                                <span className="font-semibold text-amber-300">
+                                    ₹{Number(u.unpaid_inr || 0).toFixed(2)}
+                                </span>
+                                {canSettle && (
+                                    <button
+                                        type="button"
+                                        onClick={() => openSettleModal(u)}
+                                        className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-3.5 py-1.5 rounded-xl text-xs cursor-pointer transition"
+                                    >
+                                        Settle
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    ))}
+
                     {unpaidPayouts.length === 0 && (
                         <div className="text-xs text-[#8e92a4] py-4 text-center">
                             No unpaid balances for Project #{projectId}.

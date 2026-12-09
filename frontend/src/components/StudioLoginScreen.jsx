@@ -1,10 +1,18 @@
 import { useState } from 'react';
+<<<<<<< HEAD
 import { Headphones, Lock, Server, User } from 'lucide-react';
 import { apiRequest, getApiConfig, setAuthSession } from '../api/client';
 
 export default function StudioLoginScreen({ onLoginSuccess, onBackToOps }) {
     const initial = getApiConfig();
     const [baseUrl, setBaseUrl] = useState(initial.baseUrl);
+=======
+import { Headphones, Lock, User } from 'lucide-react';
+import { apiRequest, getApiConfig, setAuthSession } from '../api/client';
+
+export default function StudioLoginScreen({ onLoginSuccess }) {
+    const apiBaseUrl = getApiConfig().baseUrl;
+>>>>>>> Integrating-Annotator-Dashboard
     const [username, setUsername] = useState('');
     const [password, setPassword] = useState('');
     const [submitting, setSubmitting] = useState(false);
@@ -15,6 +23,7 @@ export default function StudioLoginScreen({ onLoginSuccess, onBackToOps }) {
         setError('');
         setSubmitting(true);
         try {
+<<<<<<< HEAD
             const cleanUrl = baseUrl.trim();
             setAuthSession({ baseUrl: cleanUrl, token: '', user: null });
             const res = await apiRequest('/auth/login', {
@@ -25,11 +34,26 @@ export default function StudioLoginScreen({ onLoginSuccess, onBackToOps }) {
             if (res.user?.role !== 'annotator') {
                 clearAuthSessionLikeReject();
                 setError('This login screen is for Annotator Studio accounts only. Use the Internal Ops login for staff.');
+=======
+            setAuthSession({ baseUrl: apiBaseUrl, token: '', user: null });
+            const res = await apiRequest('/auth/login', {
+                method: 'POST',
+                body: { username: username.trim(), password, portal: 'studio' },
+            });
+
+            if (res.user?.role !== 'annotator') {
+                setAuthSession({ baseUrl: apiBaseUrl, token: '', user: null });
+                setError('This login screen is for Annotator Studio accounts only.');
+>>>>>>> Integrating-Annotator-Dashboard
                 return;
             }
 
             setAuthSession({
+<<<<<<< HEAD
                 baseUrl: cleanUrl,
+=======
+                baseUrl: apiBaseUrl,
+>>>>>>> Integrating-Annotator-Dashboard
                 token: res.access_token,
                 user: res.user,
             });
@@ -41,10 +65,13 @@ export default function StudioLoginScreen({ onLoginSuccess, onBackToOps }) {
         }
     };
 
+<<<<<<< HEAD
     function clearAuthSessionLikeReject() {
         setAuthSession({ baseUrl: baseUrl.trim(), token: '', user: null });
     }
 
+=======
+>>>>>>> Integrating-Annotator-Dashboard
     return (
         <div className="min-h-screen bg-[#faf7f2] text-[#1c1917] flex items-center justify-center px-4">
             <div className="w-full max-w-md bg-white border border-stone-200 rounded-3xl p-6 sm:p-8 shadow-sm space-y-6">
@@ -95,6 +122,7 @@ export default function StudioLoginScreen({ onLoginSuccess, onBackToOps }) {
                         </div>
                     </div>
 
+<<<<<<< HEAD
                     <div className="space-y-1.5">
                         <label className="text-xs font-medium text-stone-700">Backend API URL</label>
                         <div className="relative flex items-center">
@@ -108,6 +136,8 @@ export default function StudioLoginScreen({ onLoginSuccess, onBackToOps }) {
                         </div>
                     </div>
 
+=======
+>>>>>>> Integrating-Annotator-Dashboard
                     <button
                         type="submit"
                         disabled={submitting}
@@ -117,6 +147,7 @@ export default function StudioLoginScreen({ onLoginSuccess, onBackToOps }) {
                     </button>
                 </form>
 
+<<<<<<< HEAD
                 <div className="pt-2 border-t border-stone-100 flex items-center justify-between text-[11px] text-stone-500">
                     <span>First time here? Use your issued temp password.</span>
                     <button
@@ -126,6 +157,10 @@ export default function StudioLoginScreen({ onLoginSuccess, onBackToOps }) {
                     >
                         Staff Login
                     </button>
+=======
+                <div className="pt-2 border-t border-stone-100 text-[11px] text-stone-500">
+                    First time here? Use your issued temporary password.
+>>>>>>> Integrating-Annotator-Dashboard
                 </div>
             </div>
         </div>

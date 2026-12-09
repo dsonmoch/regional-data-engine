@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
     CheckCircle2,
@@ -13,6 +14,50 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../api/client';
 
+=======
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+    AlertCircle,
+    CheckCircle2,
+    ClipboardCheck,
+    Edit3,
+    ExternalLink,
+    FileAudio,
+    IndianRupee,
+    KeyRound,
+    LogOut,
+    Pause,
+    Play,
+    RefreshCw,
+    RotateCcw,
+    ShieldCheck,
+    Sparkles,
+    UserCog,
+    Volume2,
+} from 'lucide-react';
+import { apiRequest } from '../api/client';
+
+const AUDIO_SPEEDS = [0.75, 1, 1.25];
+
+function getGoogleDrivePreviewUrl(rawUrl) {
+    if (!rawUrl) return '';
+    const fileMatch = rawUrl.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+    if (fileMatch) {
+        return `https://drive.google.com/file/d/${fileMatch[1]}/preview`;
+    }
+    try {
+        const parsed = new URL(rawUrl);
+        if (parsed.hostname.includes('drive.google.com')) {
+            const id = parsed.searchParams.get('id');
+            if (id) return `https://drive.google.com/file/d/${id}/preview`;
+        }
+    } catch {
+        // Ignore invalid URL strings
+    }
+    return '';
+}
+
+>>>>>>> Integrating-Annotator-Dashboard
 export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }) {
     const [tab, setTab] = useState('workbench'); // 'workbench' | 'earnings' | 'profile'
     const [dashboard, setDashboard] = useState({
@@ -33,10 +78,22 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
     const [activeTask, setActiveTask] = useState(null);
     const [chosenLabel, setChosenLabel] = useState('');
     const [notes, setNotes] = useState('');
+<<<<<<< HEAD
+=======
+    const [playbackRate, setPlaybackRate] = useState(1);
+    const [isPlaying, setIsPlaying] = useState(false);
+    const [audioError, setAudioError] = useState('');
+>>>>>>> Integrating-Annotator-Dashboard
     const [taskStartMs, setTaskStartMs] = useState(() => Date.now());
     const [loadingTask, setLoadingTask] = useState(false);
     const [submittingTask, setSubmittingTask] = useState(false);
 
+<<<<<<< HEAD
+=======
+    const audioRef = useRef(null);
+    const notesRef = useRef(null);
+
+>>>>>>> Integrating-Annotator-Dashboard
     // Edit existing submission modal/row state
     const [editingSubId, setEditingSubId] = useState(null);
     const [editLabel, setEditLabel] = useState('');
@@ -78,17 +135,72 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
         [dashboard.projects, selectedProjectId]
     );
 
+<<<<<<< HEAD
     const fetchNextTask = useCallback(async (pid) => {
         if (!pid) return;
         setLoadingTask(true);
+=======
+    const audioUrl = useMemo(() => {
+        const p = activeTask?.payload || {};
+        return p.audio_url || p.media_url || '';
+    }, [activeTask]);
+
+    const drivePreviewUrl = useMemo(
+        () => getGoogleDrivePreviewUrl(audioUrl),
+        [audioUrl]
+    );
+
+    const isAsrTask = useMemo(
+        () => currentProject?.task_type === 'audio_asr' || Boolean(audioUrl),
+        [currentProject, audioUrl]
+    );
+
+    const labels = useMemo(() => {
+        if (currentProject?.labels?.length) return currentProject.labels;
+        if (isAsrTask) return ['Valid', 'Noisy', 'Wrong_Language', 'Unintelligible'];
+        return ['Positive', 'Neutral', 'Negative'];
+    }, [currentProject, isAsrTask]);
+
+    useEffect(() => {
+        if (audioRef.current) {
+            audioRef.current.playbackRate = playbackRate;
+        }
+    }, [playbackRate, audioUrl]);
+
+    const toggleAudioPlayback = useCallback(() => {
+        const el = audioRef.current;
+        if (!el || !audioUrl) return;
+        if (el.paused) {
+            el.play().catch(() => {
+                setAudioError('Browser could not play this audio stream directly.');
+            });
+        } else {
+            el.pause();
+        }
+    }, [audioUrl]);
+
+    const fetchNextTask = useCallback(async (pid) => {
+        if (!pid) return;
+        setLoadingTask(true);
+        setIsPlaying(false);
+        setAudioError('');
+>>>>>>> Integrating-Annotator-Dashboard
         try {
             const res = await apiRequest('/worker/tasks/next', {
                 method: 'POST',
                 body: { project_id: Number(pid) },
             });
+<<<<<<< HEAD
             setActiveTask(res.task || null);
             setChosenLabel('');
             setNotes('');
+=======
+            const task = res.task || null;
+            setActiveTask(task);
+            setChosenLabel('');
+            setNotes(task?.payload?.pre_transcript || '');
+            setPlaybackRate(1);
+>>>>>>> Integrating-Annotator-Dashboard
             setTaskStartMs(Date.now());
         } catch (e) {
             showToast('error', e.message);
@@ -108,6 +220,18 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
             showToast('error', 'Select a label before submitting.');
             return;
         }
+<<<<<<< HEAD
+=======
+        if (
+            isAsrTask &&
+            ['valid', 'clean', 'approved'].includes(chosenLabel.trim().toLowerCase()) &&
+            !notes.trim()
+        ) {
+            showToast('error', 'Enter or verify the Assamese transcript before marking Valid.');
+            notesRef.current?.focus();
+            return;
+        }
+>>>>>>> Integrating-Annotator-Dashboard
         setSubmittingTask(true);
         try {
             const elapsedSec = Math.max(1, Math.round((Date.now() - taskStartMs) / 1000));
@@ -127,6 +251,7 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
         } finally {
             setSubmittingTask(false);
         }
+<<<<<<< HEAD
     }, [activeTask, chosenLabel, notes, taskStartMs, selectedProjectId, loadDashboard, fetchNextTask, showToast]);
 
     // Number keys 1-9 select labels; Ctrl/Cmd+Enter submits
@@ -140,13 +265,40 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
                 e.preventDefault();
                 setChosenLabel(labels[idx]);
             } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+=======
+    }, [activeTask, chosenLabel, isAsrTask, notes, taskStartMs, selectedProjectId, loadDashboard, fetchNextTask, showToast]);
+
+    // Number keys 1-9 select labels; Space toggles audio; Ctrl/Cmd+Enter submits
+    useEffect(() => {
+        if (tab !== 'workbench' || !activeTask) return;
+        const onKeyDown = (e) => {
+            const isTyping = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName);
+            if (!isTyping) {
+                const idx = Number(e.key) - 1;
+                if (idx >= 0 && idx < labels.length) {
+                    e.preventDefault();
+                    setChosenLabel(labels[idx]);
+                    return;
+                }
+                if (e.code === 'Space' && audioUrl) {
+                    e.preventDefault();
+                    toggleAudioPlayback();
+                    return;
+                }
+            }
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+>>>>>>> Integrating-Annotator-Dashboard
                 e.preventDefault();
                 handleSubmitTask();
             }
         };
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
+<<<<<<< HEAD
     }, [tab, activeTask, currentProject, handleSubmitTask]);
+=======
+    }, [tab, activeTask, labels, audioUrl, toggleAudioPlayback, handleSubmitTask]);
+>>>>>>> Integrating-Annotator-Dashboard
 
     const handleSaveEditedSubmission = async (sub) => {
         if (!editLabel.trim()) return;
@@ -216,10 +368,13 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
         }
     };
 
+<<<<<<< HEAD
     const labels = currentProject?.labels?.length
         ? currentProject.labels
         : ['Positive', 'Neutral', 'Negative'];
 
+=======
+>>>>>>> Integrating-Annotator-Dashboard
     return (
         <div className="min-h-screen bg-[#f4f7f5] text-slate-900 pb-14">
             {/* Mandatory first-login password reset overlay */}
@@ -382,7 +537,11 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
                     <div className="space-y-6">
                         <div className="bg-white rounded-3xl p-5 sm:p-6 border border-slate-200/80 shadow-xs space-y-5">
                             <div className="flex flex-wrap items-center justify-between gap-3">
+<<<<<<< HEAD
                                 <div className="flex items-center gap-3">
+=======
+                                <div className="flex flex-wrap items-center gap-3">
+>>>>>>> Integrating-Annotator-Dashboard
                                     <label className="text-xs font-semibold text-slate-700">Active Project:</label>
                                     <select
                                         value={selectedProjectId || ''}
@@ -395,6 +554,14 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
                                             </option>
                                         ))}
                                     </select>
+<<<<<<< HEAD
+=======
+                                    {currentProject?.task_type && (
+                                        <span className="px-2.5 py-1 rounded-full text-[10px] font-mono uppercase bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                            {currentProject.task_type}
+                                        </span>
+                                    )}
+>>>>>>> Integrating-Annotator-Dashboard
                                 </div>
 
                                 <button
@@ -427,16 +594,140 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
                                 </div>
                             ) : (
                                 <div className="space-y-5">
+<<<<<<< HEAD
                                     <div className="flex items-center justify-between text-[11px] text-slate-500">
+=======
+                                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+>>>>>>> Integrating-Annotator-Dashboard
                                         <span>
                                             Task <strong className="text-slate-800 font-mono">#{activeTask.id}</strong>
                                             {activeTask.external_ref ? ` · ${activeTask.external_ref}` : ''}
                                         </span>
+<<<<<<< HEAD
                                         <span>Keys 1–{labels.length} to label · Ctrl+Enter to submit</span>
                                     </div>
 
                                     {/* Task Content */}
                                     <div className="bg-slate-50 border border-slate-200/90 rounded-2xl p-5 space-y-3">
+=======
+                                        <span>
+                                            Keys 1–{labels.length} to label
+                                            {audioUrl ? ' · Space to play/pause' : ''} · Ctrl+Enter to submit
+                                        </span>
+                                    </div>
+
+                                    {/* Task Content (Audio ASR, RLHF Pair, or Text) */}
+                                    <div className="bg-slate-50 border border-slate-200/90 rounded-2xl p-5 space-y-3.5">
+                                        {audioUrl && (
+                                            <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-3">
+                                                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                                                    <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800">
+                                                        <FileAudio className="w-4 h-4 text-emerald-600" />
+                                                        Audio Clip
+                                                        {activeTask.payload?.language ? ` (${activeTask.payload.language})` : ''}
+                                                    </span>
+                                                    <a
+                                                        href={audioUrl}
+                                                        target="_blank"
+                                                        rel="noreferrer"
+                                                        className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 hover:underline"
+                                                    >
+                                                        <span>Open audio URL</span>
+                                                        <ExternalLink className="w-3 h-3" />
+                                                    </a>
+                                                </div>
+
+                                                <audio
+                                                    ref={audioRef}
+                                                    controls
+                                                    preload="metadata"
+                                                    src={audioUrl}
+                                                    onCanPlay={() => setAudioError('')}
+                                                    onPlay={() => {
+                                                        setAudioError('');
+                                                        setIsPlaying(true);
+                                                    }}
+                                                    onPause={() => setIsPlaying(false)}
+                                                    onEnded={() => setIsPlaying(false)}
+                                                    onError={() => {
+                                                        setIsPlaying(false);
+                                                        const code = audioRef.current?.error?.code;
+                                                        setAudioError(
+                                                            `Audio element could not load stream (error code ${code || 'unknown'}). Check sharing permissions or use Drive Preview below.`
+                                                        );
+                                                    }}
+                                                    className="w-full"
+                                                />
+
+                                                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                                    <div className="flex items-center gap-1.5">
+                                                        <button
+                                                            type="button"
+                                                            onClick={toggleAudioPlayback}
+                                                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-medium cursor-pointer"
+                                                        >
+                                                            {isPlaying ? (
+                                                                <>
+                                                                    <Pause className="w-3.5 h-3.5" /> Pause
+                                                                </>
+                                                            ) : (
+                                                                <>
+                                                                    <Play className="w-3.5 h-3.5" /> Play
+                                                                </>
+                                                            )}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                if (audioRef.current) {
+                                                                    audioRef.current.currentTime = 0;
+                                                                    audioRef.current.play().catch(() => { });
+                                                                }
+                                                            }}
+                                                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+                                                        >
+                                                            <RotateCcw className="w-3 h-3" /> Restart
+                                                        </button>
+                                                    </div>
+
+                                                    <div className="flex items-center gap-1">
+                                                        <Volume2 className="w-3.5 h-3.5 text-slate-400 mr-0.5" />
+                                                        {AUDIO_SPEEDS.map((spd) => (
+                                                            <button
+                                                                key={spd}
+                                                                type="button"
+                                                                onClick={() => setPlaybackRate(spd)}
+                                                                className={`px-2 py-0.5 rounded-lg font-mono text-[11px] cursor-pointer ${playbackRate === spd
+                                                                    ? 'bg-emerald-600 text-white'
+                                                                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                                                                    }`}
+                                                            >
+                                                                {spd}x
+                                                            </button>
+                                                        ))}
+                                                    </div>
+                                                </div>
+
+                                                {audioError && (
+                                                    <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 space-y-2">
+                                                        <div className="flex items-start gap-2">
+                                                            <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                                                            <span>{audioError}</span>
+                                                        </div>
+                                                        {drivePreviewUrl && (
+                                                            <iframe
+                                                                title="Google Drive Audio Preview"
+                                                                src={drivePreviewUrl}
+                                                                allow="autoplay"
+                                                                className="w-full h-16 rounded-lg border border-amber-200 bg-white"
+                                                            />
+                                                        )}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        )}
+
+>>>>>>> Integrating-Annotator-Dashboard
                                         {activeTask.payload?.prompt ? (
                                             <>
                                                 <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
@@ -464,11 +755,23 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
                                                     </div>
                                                 </div>
                                             </>
+<<<<<<< HEAD
                                         ) : (
                                             <p className="text-sm sm:text-base text-slate-900 leading-relaxed whitespace-pre-wrap">
                                                 {activeTask.payload?.text || JSON.stringify(activeTask.payload, null, 2)}
                                             </p>
                                         )}
+=======
+                                        ) : activeTask.payload?.text ? (
+                                            <p className="text-sm sm:text-base text-slate-900 leading-relaxed whitespace-pre-wrap">
+                                                {activeTask.payload.text}
+                                            </p>
+                                        ) : !audioUrl ? (
+                                            <p className="text-xs font-mono text-slate-800 leading-relaxed whitespace-pre-wrap">
+                                                {JSON.stringify(activeTask.payload, null, 2)}
+                                            </p>
+                                        ) : null}
+>>>>>>> Integrating-Annotator-Dashboard
                                     </div>
 
                                     {/* Label Buttons */}
@@ -492,6 +795,7 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
                                         })}
                                     </div>
 
+<<<<<<< HEAD
                                     {/* Optional Note + Submit */}
                                     <div className="flex flex-col sm:flex-row gap-3">
                                         <input
@@ -509,6 +813,57 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
                                             <CheckCircle2 className="w-4 h-4" />
                                             {submittingTask ? 'Submitting...' : 'Submit & Load Next'}
                                         </button>
+=======
+                                    {/* Transcript / Notes + Submit */}
+                                    <div className="space-y-3">
+                                        {isAsrTask ? (
+                                            <div className="space-y-1.5">
+                                                <div className="flex items-center justify-between text-xs">
+                                                    <label className="font-medium text-slate-700">
+                                                        Assamese Transcript (edit pre-transcript if needed)
+                                                    </label>
+                                                    {activeTask.payload?.pre_transcript && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setNotes(activeTask.payload.pre_transcript)}
+                                                            className="text-[11px] font-medium text-emerald-700 hover:underline cursor-pointer"
+                                                        >
+                                                            Restore pre-transcript
+                                                        </button>
+                                                    )}
+                                                </div>
+                                                <textarea
+                                                    ref={notesRef}
+                                                    rows={3}
+                                                    value={notes}
+                                                    onChange={(e) => setNotes(e.target.value)}
+                                                    placeholder="Type or correct the spoken Assamese transcription..."
+                                                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-xs text-slate-900"
+                                                />
+                                            </div>
+                                        ) : null}
+
+                                        <div className="flex flex-col sm:flex-row gap-3">
+                                            {!isAsrTask && (
+                                                <input
+                                                    ref={notesRef}
+                                                    value={notes}
+                                                    onChange={(e) => setNotes(e.target.value)}
+                                                    placeholder="Optional note (ambiguity, dialect detail, etc.)"
+                                                    className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-xs"
+                                                />
+                                            )}
+                                            <button
+                                                type="button"
+                                                disabled={submittingTask || !chosenLabel}
+                                                onClick={handleSubmitTask}
+                                                className="sm:ml-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white cursor-pointer"
+                                            >
+                                                <CheckCircle2 className="w-4 h-4" />
+                                                {submittingTask ? 'Submitting...' : 'Submit & Load Next'}
+                                            </button>
+                                        </div>
+>>>>>>> Integrating-Annotator-Dashboard
                                     </div>
                                 </div>
                             )}
@@ -523,8 +878,14 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
                                         <tr className="border-b border-slate-200 text-slate-500">
                                             <th className="py-2 pr-3">Task</th>
                                             <th className="py-2 pr-3">Project</th>
+<<<<<<< HEAD
                                             <th className="py-2 pr-3">Text / Prompt</th>
                                             <th className="py-2 pr-3">Your Label</th>
+=======
+                                            <th className="py-2 pr-3">Text / Prompt / Clip</th>
+                                            <th className="py-2 pr-3">Your Label</th>
+                                            <th className="py-2 pr-3">Transcript / Notes</th>
+>>>>>>> Integrating-Annotator-Dashboard
                                             <th className="py-2 pr-3">Rate</th>
                                             <th className="py-2 pr-3">Payout</th>
                                             <th className="py-2 text-right">Edit</th>
@@ -534,7 +895,14 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
                                         {dashboard.recent_submissions.map((sub) => {
                                             const isEditing = editingSubId === sub.id;
                                             const preview =
+<<<<<<< HEAD
                                                 sub.payload?.text || sub.payload?.prompt || JSON.stringify(sub.payload);
+=======
+                                                sub.payload?.text ||
+                                                sub.payload?.prompt ||
+                                                sub.payload?.audio_url ||
+                                                JSON.stringify(sub.payload);
+>>>>>>> Integrating-Annotator-Dashboard
                                             return (
                                                 <tr key={sub.id}>
                                                     <td className="py-2.5 pr-3 font-mono">#{sub.task_id}</td>
@@ -559,6 +927,21 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
                                                             </span>
                                                         )}
                                                     </td>
+<<<<<<< HEAD
+=======
+                                                    <td className="py-2.5 pr-3 max-w-xs text-slate-700">
+                                                        {isEditing ? (
+                                                            <input
+                                                                value={editNotes}
+                                                                onChange={(e) => setEditNotes(e.target.value)}
+                                                                placeholder="Transcript / notes"
+                                                                className="w-full bg-slate-50 border border-slate-300 rounded-lg px-2 py-1 text-xs"
+                                                            />
+                                                        ) : (
+                                                            <span className="truncate block">{sub.notes || '—'}</span>
+                                                        )}
+                                                    </td>
+>>>>>>> Integrating-Annotator-Dashboard
                                                     <td className="py-2.5 pr-3 font-mono">₹{Number(sub.rate_inr).toFixed(2)}</td>
                                                     <td className="py-2.5 pr-3 capitalize text-slate-600">{sub.payout_status}</td>
                                                     <td className="py-2.5 text-right">
@@ -576,7 +959,11 @@ export default function AnnotatorStudio({ currentUser, onUserUpdated, onLogout }
                                                                 <button
                                                                     type="button"
                                                                     onClick={() => setEditingSubId(null)}
+<<<<<<< HEAD
                                                                     className="px-2 py-1 rounded-lg bg-slate-100 text-slate-600 text-[11px] cursor-pointer"
+=======
+                                                                    className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600 text-[11px] cursor-pointer"
+>>>>>>> Integrating-Annotator-Dashboard
                                                                 >
                                                                     Cancel
                                                                 </button>

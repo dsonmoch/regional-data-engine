@@ -151,9 +151,49 @@ def init_db(db_path: str | None = None) -> None:
                 created_at TEXT NOT NULL
             );
 
+<<<<<<< HEAD
+=======
+            CREATE TABLE IF NOT EXISTS data_sources (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                provider TEXT NOT NULL
+                    CHECK (provider IN ('s3', 'google_drive', 'local_folder', 'url')),
+                source_uri TEXT NOT NULL,
+                file_format TEXT NOT NULL DEFAULT 'auto',
+                auto_sync_enabled INTEGER NOT NULL DEFAULT 1,
+                poll_interval_minutes INTEGER NOT NULL DEFAULT 15,
+                last_checked_at TEXT,
+                last_sync_status TEXT NOT NULL DEFAULT 'idle',
+                last_sync_message TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS ingested_source_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_id INTEGER NOT NULL,
+                object_key TEXT NOT NULL,
+                version_tag TEXT NOT NULL DEFAULT '',
+                rows_imported INTEGER NOT NULL DEFAULT 0,
+                rows_skipped INTEGER NOT NULL DEFAULT 0,
+                ingested_at TEXT NOT NULL,
+                UNIQUE (source_id, object_key, version_tag),
+                FOREIGN KEY (source_id) REFERENCES data_sources(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_data_sources_project ON data_sources(project_id);
+            CREATE INDEX IF NOT EXISTS idx_ingested_files_source ON ingested_source_files(source_id);
+>>>>>>> Integrating-Annotator-Dashboard
             CREATE INDEX IF NOT EXISTS idx_tasks_project_status ON tasks(project_id, status);
             CREATE INDEX IF NOT EXISTS idx_annotations_project_user ON annotations(project_id, user_id);
             CREATE INDEX IF NOT EXISTS idx_annotations_payout_status ON annotations(payout_status);
             CREATE INDEX IF NOT EXISTS idx_leases_until ON task_leases(leased_until);
             """
         )
+
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(data_sources)").fetchall()}
+        if "file_format" not in cols:
+            conn.execute(
+                "ALTER TABLE data_sources ADD COLUMN file_format TEXT NOT NULL DEFAULT 'auto'"
+            )

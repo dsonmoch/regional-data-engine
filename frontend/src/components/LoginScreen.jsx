@@ -1,10 +1,9 @@
 import { useState } from 'react';
-import { Lock, Server, Sparkles, User } from 'lucide-react';
+import { Lock, Shield, User } from 'lucide-react';
 import { apiRequest, getApiConfig, setAuthSession } from '../api/client';
 
 export default function LoginScreen({ onLoginSuccess }) {
-    const initial = getApiConfig();
-    const [baseUrl, setBaseUrl] = useState(initial.baseUrl);
+    const apiBaseUrl = getApiConfig().baseUrl;
     const [username, setUsername] = useState('');
     const [password, setPassword] = useState('');
     const [submitting, setSubmitting] = useState(false);
@@ -15,20 +14,26 @@ export default function LoginScreen({ onLoginSuccess }) {
         setError('');
         setSubmitting(true);
         try {
-            const cleanUrl = baseUrl.trim();
-            setAuthSession({ baseUrl: cleanUrl, token: '', user: null });
+            setAuthSession({ baseUrl: apiBaseUrl, token: '', user: null });
             const res = await apiRequest('/auth/login', {
                 method: 'POST',
-                body: { username: username.trim(), password },
+                body: { username: username.trim(), password, portal: 'ops' },
             });
+
+            if (res.user?.role === 'annotator') {
+                setAuthSession({ baseUrl: apiBaseUrl, token: '', user: null });
+                setError('Annotator accounts must sign in at /studio.');
+                return;
+            }
+
             setAuthSession({
-                baseUrl: cleanUrl,
+                baseUrl: apiBaseUrl,
                 token: res.access_token,
                 user: res.user,
             });
             onLoginSuccess(res.user);
         } catch (err) {
-            setError(err.message || 'Login failed');
+            setError(err.message || 'Invalid username or password');
         } finally {
             setSubmitting(false);
         }
@@ -36,10 +41,10 @@ export default function LoginScreen({ onLoginSuccess }) {
 
     return (
         <div className="min-h-screen bg-[#0c0d12] text-[#f4f5f7] flex items-center justify-center px-4">
-            <div className="w-full max-w-md bg-[#161821] border border-white/[0.07] rounded-[28px] p-6 sm:p-8 shadow-2xl space-y-6">
+            <div className="w-full max-w-md bg-[#161821] border border-white/[0.08] rounded-[26px] p-6 sm:p-8 shadow-2xl space-y-6">
                 <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-full bg-gradient-to-tr from-blue-600 to-indigo-400 flex items-center justify-center shadow-lg shadow-blue-900/30">
-                        <Sparkles className="w-5 h-5 text-white" />
+                    <div className="w-10 h-10 rounded-2xl bg-[#2563eb] text-white flex items-center justify-center">
+                        <Shield className="w-5 h-5" />
                     </div>
                     <div>
                         <h1 className="text-xl font-semibold text-white">IndicOps Console</h1>
@@ -48,20 +53,20 @@ export default function LoginScreen({ onLoginSuccess }) {
                 </div>
 
                 {error && (
-                    <div className="bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs rounded-2xl px-4 py-3">
+                    <div className="bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs rounded-2xl px-4 py-3">
                         {error}
                     </div>
                 )}
 
                 <form onSubmit={handleSubmit} className="space-y-4">
                     <div className="space-y-1.5">
-                        <label className="text-xs text-[#8e92a4]">Username</label>
+                        <label className="text-xs font-medium text-[#c5c9d6]">Username</label>
                         <div className="relative flex items-center">
                             <User className="w-4 h-4 text-[#8e92a4] left-3.5 absolute" />
                             <input
                                 required
                                 autoFocus
-                                placeholder="davidson"
+                                placeholder="owner_test"
                                 value={username}
                                 onChange={(e) => setUsername(e.target.value)}
                                 className="w-full bg-[#0e1016] border border-white/[0.08] rounded-xl pl-10 pr-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-blue-500"
@@ -70,7 +75,7 @@ export default function LoginScreen({ onLoginSuccess }) {
                     </div>
 
                     <div className="space-y-1.5">
-                        <label className="text-xs text-[#8e92a4]">Password</label>
+                        <label className="text-xs font-medium text-[#c5c9d6]">Password</label>
                         <div className="relative flex items-center">
                             <Lock className="w-4 h-4 text-[#8e92a4] left-3.5 absolute" />
                             <input
@@ -84,25 +89,12 @@ export default function LoginScreen({ onLoginSuccess }) {
                         </div>
                     </div>
 
-                    <div className="space-y-1.5">
-                        <label className="text-xs text-[#8e92a4]">Backend API URL</label>
-                        <div className="relative flex items-center">
-                            <Server className="w-4 h-4 text-[#8e92a4] left-3.5 absolute" />
-                            <input
-                                required
-                                value={baseUrl}
-                                onChange={(e) => setBaseUrl(e.target.value)}
-                                className="w-full bg-[#0e1016] border border-white/[0.08] rounded-xl pl-10 pr-3.5 py-2.5 text-xs font-mono text-[#c5c9d6] focus:outline-none focus:border-blue-500"
-                            />
-                        </div>
-                    </div>
-
                     <button
                         type="submit"
                         disabled={submitting}
                         className="w-full bg-[#2563eb] hover:bg-blue-500 disabled:opacity-50 text-white font-semibold py-2.5 rounded-xl text-xs cursor-pointer transition"
                     >
-                        {submitting ? 'Signing in...' : 'Sign In'}
+                        {submitting ? 'Signing in...' : 'Sign In to Console'}
                     </button>
                 </form>
             </div>

@@ -6,8 +6,15 @@ import hmac
 import json
 import os
 import secrets
+<<<<<<< HEAD
 from typing import Any
 
+=======
+from threading import Lock
+from typing import Any
+
+from app.connectors import fetch_source_files, parse_records_from_text, resolve_media_url
+>>>>>>> Integrating-Annotator-Dashboard
 from app.db import get_conn, init_db
 
 ALL_PERMISSIONS: tuple[str, ...] = (
@@ -82,9 +89,23 @@ class Repository:
     def __init__(self, db_path: str | None = None) -> None:
         self.db_path = db_path or os.getenv("DB_PATH", "data/operations.db")
         init_db(self.db_path)
+<<<<<<< HEAD
 
     def _conn(self):
         return get_conn(self.db_path)
+=======
+        self._sync_locks_guard = Lock()
+        self._sync_locks: dict[int, Lock] = {}
+
+    def _conn(self):
+        return get_conn(self.db_path)
+
+    def _get_source_lock(self, source_id: int) -> Lock:
+        with self._sync_locks_guard:
+            if source_id not in self._sync_locks:
+                self._sync_locks[source_id] = Lock()
+            return self._sync_locks[source_id]
+>>>>>>> Integrating-Annotator-Dashboard
 
     @staticmethod
     def _serialize_user(row: Any, include_hash: bool = False) -> dict[str, Any]:
@@ -494,6 +515,398 @@ class Repository:
                 for r in rows
             ]
 
+<<<<<<< HEAD
+=======
+    # -------------------- Data Sources & Auto-Sync --------------------
+    def create_data_source(
+        self,
+        *,
+        project_id: int,
+        name: str,
+        provider: str,
+        source_uri: str,
+        file_format: str = "auto",
+        auto_sync_enabled: bool = True,
+        poll_interval_minutes: int = 15,
+    ) -> dict[str, Any]:
+        clean_provider = provider.strip().lower()
+        if clean_provider not in ("s3", "google_drive", "local_folder", "url"):
+            raise ValueError("Provider must be one of: s3, google_drive, local_folder, url")
+        clean_format = (file_format or "auto").strip().lower()
+        if clean_format not in ("auto", "jsonl", "json", "csv", "txt", "audio_files"):
+            raise ValueError(
+                "file_format must be one of: auto, jsonl, json, csv, txt, audio_files"
+            )
+        if not name.strip() or not source_uri.strip():
+            raise ValueError("Source name and source URI/URL are required")
+
+        now_iso = _utc_now_iso()
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO data_sources (
+                    project_id, name, provider, source_uri, file_format,
+                    auto_sync_enabled, poll_interval_minutes, last_checked_at,
+                    last_sync_status, last_sync_message, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'idle', 'Not synced yet', ?)
+                """,
+                (
+                    int(project_id),
+                    name.strip(),
+                    clean_provider,
+                    source_uri.strip(),
+                    clean_format,
+                    int(bool(auto_sync_enabled)),
+                    max(1, int(poll_interval_minutes)),
+                    now_iso,
+                ),
+            )
+            source_id = int(cur.lastrowid)
+
+        row = self.get_data_source(source_id)
+        assert row is not None
+        return row
+
+    def get_data_source(self, source_id: int) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT ds.*,
+                       (SELECT COUNT(*) FROM ingested_source_files f WHERE f.source_id = ds.id) AS files_ingested,
+                       (SELECT COALESCE(SUM(f.rows_imported), 0) FROM ingested_source_files f WHERE f.source_id = ds.id) AS total_rows_imported
+                FROM data_sources ds
+                WHERE ds.id = ?
+                """,
+                (source_id,),
+            ).fetchone()
+            if not row:
+                return None
+            data = dict(row)
+            data["file_format"] = data.get("file_format") or "auto"
+            data["auto_sync_enabled"] = bool(data["auto_sync_enabled"])
+            return data
+
+    def list_data_sources(self, project_id: int | None = None) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            if project_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT ds.*,
+                           (SELECT COUNT(*) FROM ingested_source_files f WHERE f.source_id = ds.id) AS files_ingested,
+                           (SELECT COALESCE(SUM(f.rows_imported), 0) FROM ingested_source_files f WHERE f.source_id = ds.id) AS total_rows_imported
+                    FROM data_sources ds
+                    WHERE ds.project_id = ?
+                    ORDER BY ds.id DESC
+                    """,
+                    (int(project_id),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT ds.*,
+                           (SELECT COUNT(*) FROM ingested_source_files f WHERE f.source_id = ds.id) AS files_ingested,
+                           (SELECT COALESCE(SUM(f.rows_imported), 0) FROM ingested_source_files f WHERE f.source_id = ds.id) AS total_rows_imported
+                    FROM data_sources ds
+                    ORDER BY ds.id DESC
+                    """
+                ).fetchall()
+            return [
+                {
+                    **dict(r),
+                    "file_format": r["file_format"] if "file_format" in r.keys() and r["file_format"] else "auto",
+                    "auto_sync_enabled": bool(r["auto_sync_enabled"]),
+                }
+                for r in rows
+            ]
+
+    def sync_data_source(self, source_id: int, actor: str = "system_poller") -> dict[str, Any]:
+        source = self.get_data_source(source_id)
+        if not source:
+            raise ValueError(f"Data source #{source_id} not found")
+
+        project = self.get_project(int(source["project_id"]))
+        if not project:
+            raise ValueError(f"Target project #{source['project_id']} not found")
+
+        file_format = str(source.get("file_format") or "auto")
+        lock = self._get_source_lock(source_id)
+        with lock:
+            checked_at = _utc_now_iso()
+            try:
+                remote_files = fetch_source_files(
+                    source["provider"],
+                    source["source_uri"],
+                    file_format=file_format,
+                )
+                new_files_count = 0
+                total_imported = 0
+                total_skipped = 0
+
+                with self._conn() as conn:
+                    for f in remote_files:
+                        already = conn.execute(
+                            """
+                            SELECT 1 FROM ingested_source_files
+                            WHERE source_id = ? AND object_key = ? AND version_tag = ?
+                            """,
+                            (source_id, f["object_key"], f["version_tag"]),
+                        ).fetchone()
+                        if already:
+                            continue
+
+                        parsed_items, skipped_in_file = parse_records_from_text(
+                            f["filename"],
+                            f["content"],
+                            default_overlap=int(project["overlap_count"]),
+                            file_format=file_format,
+                            scrub_pii=True,
+                            deduplicate=True,
+                        )
+                        imported_in_file = self.import_tasks(
+                            project_id=int(source["project_id"]),
+                            items=parsed_items,
+                            default_overlap=int(project["overlap_count"]),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO ingested_source_files (
+                                source_id, object_key, version_tag,
+                                rows_imported, rows_skipped, ingested_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                source_id,
+                                f["object_key"],
+                                f["version_tag"],
+                                imported_in_file,
+                                skipped_in_file,
+                                checked_at,
+                            ),
+                        )
+                        new_files_count += 1
+                        total_imported += imported_in_file
+                        total_skipped += skipped_in_file
+
+                    msg = (
+                        f"Synced {new_files_count} new file(s), imported {total_imported} task(s)"
+                        if new_files_count > 0
+                        else "No new data found"
+                    )
+                    conn.execute(
+                        """
+                        UPDATE data_sources
+                        SET last_checked_at = ?, last_sync_status = 'ok', last_sync_message = ?
+                        WHERE id = ?
+                        """,
+                        (checked_at, msg, source_id),
+                    )
+
+                self.log_audit(
+                    event_type="data_source_synced",
+                    actor=actor,
+                    details={
+                        "source_id": source_id,
+                        "provider": source["provider"],
+                        "file_format": file_format,
+                        "project_id": source["project_id"],
+                        "new_files": new_files_count,
+                        "imported_tasks": total_imported,
+                        "skipped_duplicates": total_skipped,
+                    },
+                )
+                updated_source = self.get_data_source(source_id)
+                assert updated_source is not None
+                return {
+                    "status": "ok",
+                    "new_files": new_files_count,
+                    "imported_tasks": total_imported,
+                    "skipped_duplicates": total_skipped,
+                    "message": msg,
+                    "source": updated_source,
+                }
+            except Exception as exc:
+                err_msg = str(exc)
+                with self._conn() as conn:
+                    conn.execute(
+                        """
+                        UPDATE data_sources
+                        SET last_checked_at = ?, last_sync_status = 'error', last_sync_message = ?
+                        WHERE id = ?
+                        """,
+                        (checked_at, err_msg[:300], source_id),
+                    )
+                self.log_audit(
+                    event_type="data_source_sync_failed",
+                    actor=actor,
+                    details={"source_id": source_id, "error": err_msg[:300]},
+                )
+                raise
+
+    def run_due_auto_syncs(self) -> int:
+        now = _utc_now()
+        due_ids: list[int] = []
+        for src in self.list_data_sources():
+            if not src.get("auto_sync_enabled"):
+                continue
+            last_checked = src.get("last_checked_at")
+            interval_min = max(1, int(src.get("poll_interval_minutes") or 15))
+            if not last_checked:
+                due_ids.append(int(src["id"]))
+                continue
+            try:
+                last_dt = datetime.fromisoformat(last_checked)
+                if now - last_dt >= timedelta(minutes=interval_min):
+                    due_ids.append(int(src["id"]))
+            except ValueError:
+                due_ids.append(int(src["id"]))
+
+        synced = 0
+        for sid in due_ids:
+            try:
+                self.sync_data_source(sid, actor="auto_sync_loop")
+                synced += 1
+            except Exception as exc:
+                print(f"[auto-sync] source #{sid} error: {exc}")
+        return synced
+
+    # -------------------- Delete Operations --------------------
+    def delete_data_source(self, source_id: int) -> dict[str, Any]:
+        source = self.get_data_source(source_id)
+        if not source:
+            raise ValueError(f"Data source #{source_id} not found")
+
+        lock = self._get_source_lock(source_id)
+        with lock:
+            with self._conn() as conn:
+                conn.execute(
+                    "DELETE FROM ingested_source_files WHERE source_id = ?",
+                    (int(source_id),),
+                )
+                conn.execute(
+                    "DELETE FROM data_sources WHERE id = ?",
+                    (int(source_id),),
+                )
+        return {"status": "deleted", "source_id": int(source_id), "name": source["name"]}
+
+    def remove_project_assignment(self, project_id: int, user_id: int) -> bool:
+        with self._conn() as conn:
+            conn.execute(
+                """
+                DELETE FROM task_leases
+                WHERE user_id = ? AND task_id IN (
+                    SELECT id FROM tasks WHERE project_id = ?
+                )
+                """,
+                (int(user_id), int(project_id)),
+            )
+            cur = conn.execute(
+                "DELETE FROM project_assignments WHERE project_id = ? AND user_id = ?",
+                (int(project_id), int(user_id)),
+            )
+            return cur.rowcount > 0
+
+    def delete_task(self, project_id: int, task_id: int) -> dict[str, Any]:
+        with self._conn() as conn:
+            task = conn.execute(
+                "SELECT id, external_ref FROM tasks WHERE id = ? AND project_id = ?",
+                (int(task_id), int(project_id)),
+            ).fetchone()
+            if not task:
+                raise ValueError(f"Task #{task_id} not found in Project #{project_id}")
+
+            paid_count = conn.execute(
+                "SELECT COUNT(*) FROM annotations WHERE task_id = ? AND payout_status = 'paid'",
+                (int(task_id),),
+            ).fetchone()[0]
+            if paid_count > 0:
+                raise ValueError("Cannot delete a task that has already been paid out")
+
+            conn.execute("DELETE FROM task_leases WHERE task_id = ?", (int(task_id),))
+            conn.execute("DELETE FROM annotations WHERE task_id = ?", (int(task_id),))
+            conn.execute("DELETE FROM tasks WHERE id = ?", (int(task_id),))
+        return {"status": "deleted", "task_id": int(task_id)}
+
+    def delete_project(self, project_id: int) -> dict[str, Any]:
+        proj = self.get_project(project_id)
+        if not proj:
+            raise ValueError(f"Project #{project_id} not found")
+
+        with self._conn() as conn:
+            batch_count = conn.execute(
+                "SELECT COUNT(*) FROM payout_batches WHERE project_id = ?",
+                (int(project_id),),
+            ).fetchone()[0]
+            paid_anns = conn.execute(
+                "SELECT COUNT(*) FROM annotations WHERE project_id = ? AND payout_status = 'paid'",
+                (int(project_id),),
+            ).fetchone()[0]
+            if batch_count > 0 or paid_anns > 0:
+                raise ValueError(
+                    "Cannot delete a project with settled payout batches or paid annotations"
+                )
+
+            conn.execute(
+                """
+                DELETE FROM task_leases
+                WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?)
+                """,
+                (int(project_id),),
+            )
+            conn.execute("DELETE FROM annotations WHERE project_id = ?", (int(project_id),))
+            conn.execute("DELETE FROM tasks WHERE project_id = ?", (int(project_id),))
+            conn.execute(
+                "DELETE FROM project_assignments WHERE project_id = ?",
+                (int(project_id),),
+            )
+            conn.execute(
+                """
+                DELETE FROM ingested_source_files
+                WHERE source_id IN (SELECT id FROM data_sources WHERE project_id = ?)
+                """,
+                (int(project_id),),
+            )
+            conn.execute("DELETE FROM data_sources WHERE project_id = ?", (int(project_id),))
+            conn.execute("DELETE FROM projects WHERE id = ?", (int(project_id),))
+
+        return {"status": "deleted", "project_id": int(project_id), "name": proj["name"]}
+
+    def delete_user(self, username: str) -> dict[str, Any]:
+        target = self.get_user_by_username(username)
+        if not target:
+            raise ValueError("User not found")
+        if target["role"] == "owner":
+            raise ValueError("Owner accounts cannot be deleted")
+
+        uid = int(target["id"])
+        with self._conn() as conn:
+            batch_count = conn.execute(
+                "SELECT COUNT(*) FROM payout_batches WHERE user_id = ?",
+                (uid,),
+            ).fetchone()[0]
+            paid_anns = conn.execute(
+                "SELECT COUNT(*) FROM annotations WHERE user_id = ? AND payout_status = 'paid'",
+                (uid,),
+            ).fetchone()[0]
+            if batch_count > 0 or paid_anns > 0:
+                raise ValueError(
+                    "Cannot delete a user with settled payout history. Deactivate the account instead."
+                )
+
+            conn.execute("DELETE FROM task_leases WHERE user_id = ?", (uid,))
+            conn.execute("DELETE FROM annotations WHERE user_id = ?", (uid,))
+            conn.execute("DELETE FROM project_assignments WHERE user_id = ?", (uid,))
+            conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+
+        return {
+            "status": "deleted",
+            "user_id": uid,
+            "username": target["username"],
+            "role": target["role"],
+        }
+
+>>>>>>> Integrating-Annotator-Dashboard
     # -------------------- Tasks, Leases & Annotations --------------------
     def import_tasks(
         self,
@@ -598,7 +1011,18 @@ class Repository:
             )
 
             task = dict(row)
+<<<<<<< HEAD
             task["payload"] = json.loads(task.pop("payload_json"))
+=======
+            payload = json.loads(task.pop("payload_json"))
+            for media_key in ("audio_url", "image_url", "video_url"):
+                if isinstance(payload.get(media_key), str) and payload[media_key].strip():
+                    try:
+                        payload[media_key] = resolve_media_url(payload[media_key])
+                    except Exception:
+                        pass
+            task["payload"] = payload
+>>>>>>> Integrating-Annotator-Dashboard
             task["is_golden"] = bool(task["is_golden"])
             task.pop("expected_label", None)
             task["leased_until"] = lease_until
@@ -1087,7 +1511,18 @@ class Repository:
                     t.payload_json,
                     t.final_label AS label,
                     t.status AS task_status,
+<<<<<<< HEAD
                     MAX(a.submitted_at) AS submitted_at
+=======
+                    MAX(a.submitted_at) AS submitted_at,
+                    (
+                        SELECT a2.notes
+                        FROM annotations a2
+                        WHERE a2.task_id = t.id AND a2.human_label = t.final_label
+                        ORDER BY a2.id DESC
+                        LIMIT 1
+                    ) AS transcript
+>>>>>>> Integrating-Annotator-Dashboard
                 FROM tasks t
                 LEFT JOIN annotations a ON a.task_id = t.id
                 WHERE t.project_id = ?
@@ -1104,5 +1539,64 @@ class Repository:
                 payload = json.loads(item.pop("payload_json", "{}") or "{}")
                 item["payload"] = payload
                 item["text"] = payload.get("text") or payload.get("prompt") or ""
+<<<<<<< HEAD
                 out.append(item)
             return out
+=======
+                if payload.get("audio_url"):
+                    item["audio_url"] = payload["audio_url"]
+                if payload.get("image_url"):
+                    item["image_url"] = payload["image_url"]
+                if payload.get("video_url"):
+                    item["video_url"] = payload["video_url"]
+                out.append(item)
+            return out
+
+    def update_project(
+        self,
+        project_id: int,
+        *,
+        name: str,
+        client_name: str,
+        task_type: str = "classification",
+        guidelines_md: str = "",
+        labels: list[str] | None = None,
+        rate_per_task_inr: float = 4.5,
+        min_golden_accuracy_pct: float = 85.0,
+        overlap_count: int = 2,
+    ) -> dict[str, Any]:
+        existing = self.get_project(project_id)
+        if not existing:
+            raise ValueError(f"Project #{project_id} not found")
+
+        clean_labels = [str(x).strip() for x in (labels or []) if str(x).strip()]
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE projects
+                SET name = ?,
+                    client_name = ?,
+                    task_type = ?,
+                    guidelines_md = ?,
+                    labels_json = ?,
+                    rate_per_task_inr = ?,
+                    min_golden_accuracy_pct = ?,
+                    overlap_count = ?
+                WHERE id = ?
+                """,
+                (
+                    name.strip(),
+                    client_name.strip(),
+                    task_type.strip(),
+                    guidelines_md.strip(),
+                    json.dumps(clean_labels, ensure_ascii=False),
+                    float(rate_per_task_inr),
+                    float(min_golden_accuracy_pct),
+                    max(1, int(overlap_count)),
+                    int(project_id),
+                ),
+            )
+        updated = self.get_project(project_id)
+        assert updated is not None
+        return updated
+>>>>>>> Integrating-Annotator-Dashboard

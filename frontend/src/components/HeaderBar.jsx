@@ -20,8 +20,6 @@ export default function HeaderBar({
     onLogout,
     activeTab,
     setActiveTab,
-    projectId,
-    setProjectId,
     serverStatus,
     onRefresh,
     loading,
@@ -43,18 +41,8 @@ export default function HeaderBar({
                         </span>
                     </div>
 
+                    {/* Mobile Controls */}
                     <div className="flex items-center gap-2 lg:hidden">
-                        <div className="flex items-center gap-1.5 bg-[#161821] border border-white/[0.06] rounded-full px-3 py-1.5">
-                            <span className="text-[11px] text-[#8e92a4]">PID</span>
-                            <input
-                                type="number"
-                                min="1"
-                                value={projectId}
-                                onChange={(e) => setProjectId(Number(e.target.value || 3))}
-                                className="w-10 bg-transparent text-xs font-semibold text-white focus:outline-none text-center"
-                            />
-                        </div>
-
                         <button
                             type="button"
                             onClick={onRefresh}
@@ -94,18 +82,8 @@ export default function HeaderBar({
                     })}
                 </nav>
 
+                {/* Desktop Controls */}
                 <div className="hidden lg:flex items-center gap-2">
-                    <div className="flex items-center gap-2 bg-[#161821] border border-white/[0.06] rounded-full px-3.5 py-1.5">
-                        <span className="text-[11px] text-[#8e92a4]">Project</span>
-                        <input
-                            type="number"
-                            min="1"
-                            value={projectId}
-                            onChange={(e) => setProjectId(Number(e.target.value || 3))}
-                            className="w-11 bg-transparent text-xs font-semibold text-white focus:outline-none text-center"
-                        />
-                    </div>
-
                     <button
                         type="button"
                         onClick={onRefresh}
