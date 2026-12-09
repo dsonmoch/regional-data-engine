@@ -15,6 +15,8 @@ import httpx
 from app.ingest import compute_content_hash, redact_pii
 
 SUPPORTED_EXTENSIONS = (".jsonl", ".json", ".csv", ".txt")
+AUDIO_EXTENSIONS = (".wav", ".mp3", ".m4a", ".ogg", ".flac")
+ALLOWED_FORMATS = ("auto", "jsonl", "json", "csv", "txt", "audio_files")
 SKIP_PAYLOAD_KEYS = {
     "external_ref",
     "external_id",
@@ -49,6 +51,29 @@ def _parse_s3_uri(uri: str) -> tuple[str, str]:
     raise ValueError("S3 URI must use the format s3://bucket-name/prefix/")
 
 
+def _get_s3_client():
+    import boto3
+
+    return boto3.client(
+        "s3",
+        region_name=os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or None,
+        endpoint_url=os.getenv("S3_ENDPOINT_URL") or None,
+    )
+
+
+def resolve_media_url(raw_url: str, expires_in: int = 1800) -> str:
+    cleaned = (raw_url or "").strip()
+    if not cleaned.startswith("s3://"):
+        return cleaned
+    bucket, key = _parse_s3_uri(cleaned)
+    client = _get_s3_client()
+    return client.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": bucket, "Key": key},
+        ExpiresIn=expires_in,
+    )
+
+
 def _scrub_value(val: Any) -> Any:
     if isinstance(val, str):
         return redact_pii(val)
@@ -59,22 +84,58 @@ def _scrub_value(val: Any) -> Any:
     return val
 
 
+def _resolve_format(filename: str, file_format: str) -> str:
+    fmt = (file_format or "auto").strip().lower()
+    if fmt not in ALLOWED_FORMATS:
+        raise ValueError(f"Unsupported file_format '{file_format}'")
+    if fmt != "auto":
+        return fmt
+    lower_name = filename.lower()
+    if lower_name.endswith(".jsonl"):
+        return "jsonl"
+    if lower_name.endswith(".json"):
+        return "json"
+    if lower_name.endswith(".csv"):
+        return "csv"
+    if lower_name.endswith(".txt"):
+        return "txt"
+    if lower_name.endswith(AUDIO_EXTENSIONS):
+        return "audio_files"
+    raise ValueError(f"Cannot infer file format from '{filename}'")
+
+
+def _build_audio_manifest_json(stem: str, audio_uri: str) -> str:
+    return json.dumps(
+        {
+            "external_ref": stem,
+            "audio_url": audio_uri,
+            "pre_transcript": "",
+            "language": "as",
+        },
+        ensure_ascii=False,
+    )
+
+
 def parse_records_from_text(
     filename: str,
     text_data: str,
     default_overlap: int,
     *,
+    file_format: str = "auto",
     scrub_pii: bool = True,
     deduplicate: bool = True,
 ) -> tuple[list[dict[str, Any]], int]:
-    lower_name = filename.lower()
-    if lower_name.endswith(".jsonl"):
+    fmt = _resolve_format(filename, file_format)
+    if fmt == "audio_files":
+        parsed_audio = json.loads(text_data)
+        raw_records = [parsed_audio] if isinstance(parsed_audio, dict) else parsed_audio
+    elif fmt == "jsonl":
         raw_records = [
             json.loads(line)
             for line in text_data.splitlines()
             if line.strip()
         ]
-    elif lower_name.endswith(".json"):
+    elif fmt == "json":
         parsed = json.loads(text_data)
         if isinstance(parsed, list):
             raw_records = parsed
@@ -82,16 +143,16 @@ def parse_records_from_text(
             raw_records = parsed["tasks"]
         else:
             raise ValueError("JSON file must be a list of task objects or {'tasks': [...]}")
-    elif lower_name.endswith(".csv"):
+    elif fmt == "csv":
         raw_records = list(csv.DictReader(io.StringIO(text_data)))
-    elif lower_name.endswith(".txt"):
+    elif fmt == "txt":
         raw_records = [
             {"external_ref": f"line_{idx}", "text": line.strip()}
             for idx, line in enumerate(text_data.splitlines(), start=1)
             if line.strip()
         ]
     else:
-        raise ValueError(f"Unsupported file extension for '{filename}'")
+        raise ValueError(f"Unsupported file format '{fmt}' for '{filename}'")
 
     seen_hashes: set[str] = set()
     skipped_duplicates = 0
@@ -142,41 +203,52 @@ def parse_records_from_text(
     return items, skipped_duplicates
 
 
-def fetch_source_files(provider: str, source_uri: str) -> list[dict[str, str]]:
+def fetch_source_files(
+    provider: str,
+    source_uri: str,
+    file_format: str = "auto",
+) -> list[dict[str, str]]:
     """
     Returns a list of dicts:
       {"object_key": ..., "version_tag": ..., "filename": ..., "content": ...}
     """
     clean_provider = provider.strip().lower()
     uri = source_uri.strip()
+    fmt = (file_format or "auto").strip().lower()
+    if fmt not in ALLOWED_FORMATS:
+        raise ValueError(f"Unsupported file_format '{file_format}'")
+
+    allowed_exts = (
+        AUDIO_EXTENSIONS
+        if fmt == "audio_files"
+        else (SUPPORTED_EXTENSIONS + AUDIO_EXTENSIONS if fmt == "auto" else (f".{fmt}",))
+    )
 
     if clean_provider == "s3":
-        import boto3  # Imported lazily so non-S3 users don't fail if boto3 isn't installed yet
-
         bucket, prefix = _parse_s3_uri(uri)
-        client = boto3.client(
-            "s3",
-            region_name=os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or None,
-            endpoint_url=os.getenv("S3_ENDPOINT_URL") or None,
-        )
+        client = _get_s3_client()
         paginator = client.get_paginator("list_objects_v2")
         discovered: list[dict[str, str]] = []
 
         for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
             for obj in page.get("Contents", []):
                 key = str(obj["Key"])
-                if key.endswith("/") or not key.lower().endswith(SUPPORTED_EXTENSIONS):
+                if key.endswith("/") or not key.lower().endswith(allowed_exts):
                     continue
                 etag = str(obj.get("ETag", "")).strip('"')
                 last_mod = obj["LastModified"].isoformat() if obj.get("LastModified") else ""
                 version_tag = f"{etag}:{last_mod}"
-                resp = client.get_object(Bucket=bucket, Key=key)
-                content = resp["Body"].read().decode("utf-8-sig")
+                key_path = Path(key)
+                if key.lower().endswith(AUDIO_EXTENSIONS):
+                    content = _build_audio_manifest_json(key_path.stem, f"s3://{bucket}/{key}")
+                else:
+                    resp = client.get_object(Bucket=bucket, Key=key)
+                    content = resp["Body"].read().decode("utf-8-sig")
                 discovered.append(
                     {
                         "object_key": key,
                         "version_tag": version_tag,
-                        "filename": Path(key).name,
+                        "filename": key_path.name,
                         "content": content,
                     }
                 )
@@ -184,6 +256,27 @@ def fetch_source_files(provider: str, source_uri: str) -> list[dict[str, str]]:
 
     if clean_provider in ("google_drive", "url"):
         target_url = _normalize_google_drive_url(uri) if clean_provider == "google_drive" else uri
+        if clean_provider == "google_drive" and "/folders/" in uri:
+            raise ValueError(
+                "Google Drive folder links are not supported directly. Share a single file link (/file/d/...) or a .jsonl/.csv manifest."
+            )
+
+        parsed_path = Path(urlparse(target_url).path)
+        is_direct_audio = fmt == "audio_files" or parsed_path.suffix.lower() in AUDIO_EXTENSIONS
+
+        if is_direct_audio:
+            qs_id = parse_qs(urlparse(target_url).query).get("id", [None])[0]
+            stem = qs_id or parsed_path.stem or "audio_clip"
+            content = _build_audio_manifest_json(stem, target_url)
+            return [
+                {
+                    "object_key": target_url,
+                    "version_tag": hashlib.sha256(target_url.encode("utf-8")).hexdigest()[:16],
+                    "filename": f"{stem}.wav",
+                    "content": content,
+                }
+            ]
+
         with httpx.Client(timeout=30.0, follow_redirects=True) as http:
             resp = http.get(target_url)
             resp.raise_for_status()
@@ -191,11 +284,15 @@ def fetch_source_files(provider: str, source_uri: str) -> list[dict[str, str]]:
 
         cd = resp.headers.get("content-disposition", "")
         fname_match = re.search(r'filename="?([^";]+)"?', cd)
-        parsed_path = Path(urlparse(target_url).path)
+        default_ext = ".jsonl" if fmt == "auto" else f".{fmt}"
         filename = (
             fname_match.group(1)
             if fname_match
-            else (parsed_path.name if parsed_path.suffix.lower() in SUPPORTED_EXTENSIONS else "dataset.jsonl")
+            else (
+                parsed_path.name
+                if parsed_path.suffix.lower() in SUPPORTED_EXTENSIONS
+                else f"dataset{default_ext}"
+            )
         )
         version_tag = (
             resp.headers.get("etag")
@@ -218,16 +315,20 @@ def fetch_source_files(provider: str, source_uri: str) -> list[dict[str, str]]:
 
         discovered_local: list[dict[str, str]] = []
         for entry in sorted(folder.rglob("*")):
-            if not entry.is_file() or entry.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            if not entry.is_file() or entry.suffix.lower() not in allowed_exts:
                 continue
             stat = entry.stat()
             version_tag = f"{stat.st_size}:{stat.st_mtime_ns}"
+            if entry.suffix.lower() in AUDIO_EXTENSIONS:
+                content = _build_audio_manifest_json(entry.stem, str(entry.resolve()))
+            else:
+                content = entry.read_text(encoding="utf-8-sig")
             discovered_local.append(
                 {
                     "object_key": str(entry.resolve()),
                     "version_tag": version_tag,
                     "filename": entry.name,
-                    "content": entry.read_text(encoding="utf-8-sig"),
+                    "content": content,
                 }
             )
         return discovered_local

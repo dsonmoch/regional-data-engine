@@ -158,6 +158,7 @@ def init_db(db_path: str | None = None) -> None:
                 provider TEXT NOT NULL
                     CHECK (provider IN ('s3', 'google_drive', 'local_folder', 'url')),
                 source_uri TEXT NOT NULL,
+                file_format TEXT NOT NULL DEFAULT 'auto',
                 auto_sync_enabled INTEGER NOT NULL DEFAULT 1,
                 poll_interval_minutes INTEGER NOT NULL DEFAULT 15,
                 last_checked_at TEXT,
@@ -187,3 +188,9 @@ def init_db(db_path: str | None = None) -> None:
             CREATE INDEX IF NOT EXISTS idx_leases_until ON task_leases(leased_until);
             """
         )
+
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(data_sources)").fetchall()}
+        if "file_format" not in cols:
+            conn.execute(
+                "ALTER TABLE data_sources ADD COLUMN file_format TEXT NOT NULL DEFAULT 'auto'"
+            )

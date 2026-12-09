@@ -1,6 +1,7 @@
-import { useState } from 'react';
-import { Lock, Shield, UserPlus } from 'lucide-react';
+import { useCallback, useMemo, useState } from 'react';
+import { Lock, Shield, Trash2, UserPlus } from 'lucide-react';
 import { apiRequest } from '../api/client';
+import ConfirmModal from './ConfirmModal';
 
 const PERMISSION_ITEMS = [
     { key: 'settle_payouts', label: 'Settle Payouts & TDS' },
@@ -81,6 +82,25 @@ export default function OperationsTab({
     });
     const [busyUser, setBusyUser] = useState(null);
 
+    const [confirmState, setConfirmState] = useState({
+        open: false,
+        title: '',
+        message: '',
+        confirmLabel: 'Delete',
+        loading: false,
+        onConfirm: null,
+    });
+
+    const closeConfirm = useCallback(() => {
+        setConfirmState((prev) => ({ ...prev, open: false, loading: false, onConfirm: null }));
+    }, []);
+
+    // Exclude annotators so this section lists admins (and owners) only
+    const adminPanelUsers = useMemo(
+        () => (panelUsers || []).filter((u) => (u.role || '').toLowerCase() !== 'annotator'),
+        [panelUsers]
+    );
+
     const handleCreateUser = async (e) => {
         e.preventDefault();
         try {
@@ -138,279 +158,337 @@ export default function OperationsTab({
         }
     };
 
+    const requestDeleteAdminUser = (targetUser) => {
+        setConfirmState({
+            open: true,
+            title: `Delete ${targetUser.role === 'owner' ? 'Owner' : 'Admin'} @${targetUser.username}?`,
+            message: `Permanently delete account @${targetUser.username} (${targetUser.full_name})?`,
+            confirmLabel: 'Delete Account',
+            loading: false,
+            onConfirm: async () => {
+                setConfirmState((prev) => ({ ...prev, loading: true }));
+                setBusyUser(targetUser.username);
+                try {
+                    await apiRequest(`/auth/users/${encodeURIComponent(targetUser.username)}`, {
+                        method: 'DELETE',
+                    });
+                    notify('success', `Deleted account @${targetUser.username}.`);
+                    await onRefreshPanelUsers();
+                    closeConfirm();
+                } catch (err) {
+                    notify('error', err.message);
+                    closeConfirm();
+                } finally {
+                    setBusyUser(null);
+                }
+            },
+        });
+    };
+
     return (
-        <div className="space-y-5">
-            {/* OWNER-ONLY TEAM & PERMISSION MANAGEMENT */}
-            {isOwner && (
-                <div className="bg-[#161821] border border-emerald-500/20 rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                            <Shield className="w-4 h-4 text-emerald-400" />
-                            <h2 className="text-base font-medium text-white">
-                                Owner Console · Admin Users &amp; Permissions
-                            </h2>
-                        </div>
-                        <span className="text-[11px] text-[#8e92a4]">
-                            Only Owner accounts can create users or change role permissions
-                        </span>
-                    </div>
+        <>
+            <ConfirmModal
+                open={confirmState.open}
+                title={confirmState.title}
+                message={confirmState.message}
+                confirmLabel={confirmState.confirmLabel}
+                loading={confirmState.loading}
+                onConfirm={confirmState.onConfirm}
+                onCancel={closeConfirm}
+            />
 
-                    <form onSubmit={handleCreateUser} className="bg-[#1e212e] rounded-2xl p-4 space-y-3.5">
-                        <div className="text-xs font-medium text-white flex items-center gap-1.5">
-                            <UserPlus className="w-3.5 h-3.5 text-blue-400" />
-                            <span>Add Admin or Owner User</span>
-                        </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                            <input
-                                required
-                                placeholder="Username (e.g. ops_lead)"
-                                value={newUserForm.username}
-                                onChange={(e) => setNewUserForm({ ...newUserForm, username: e.target.value })}
-                                className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2 text-xs text-white"
-                            />
-                            <input
-                                required
-                                placeholder="Full Name"
-                                value={newUserForm.full_name}
-                                onChange={(e) => setNewUserForm({ ...newUserForm, full_name: e.target.value })}
-                                className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2 text-xs text-white"
-                            />
-                            <input
-                                required
-                                type="password"
-                                minLength={8}
-                                placeholder="Password (min 8 chars)"
-                                value={newUserForm.password}
-                                onChange={(e) => setNewUserForm({ ...newUserForm, password: e.target.value })}
-                                className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2 text-xs text-white"
-                            />
-                            <select
-                                value={newUserForm.role}
-                                onChange={(e) => setNewUserForm({ ...newUserForm, role: e.target.value })}
-                                className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2 text-xs text-white"
-                            >
-                                <option value="admin">Role: Admin (Custom Perms)</option>
-                                <option value="owner">Role: Owner (Full Access)</option>
-                            </select>
-                        </div>
-
-                        {newUserForm.role === 'admin' && (
-                            <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-[#d6d9e4]">
-                                {PERMISSION_ITEMS.map((perm) => (
-                                    <label key={perm.key} className="flex items-center gap-1.5 cursor-pointer">
-                                        <input
-                                            type="checkbox"
-                                            checked={Boolean(newUserForm.permissions[perm.key])}
-                                            onChange={(e) =>
-                                                setNewUserForm((prev) => ({
-                                                    ...prev,
-                                                    permissions: { ...prev.permissions, [perm.key]: e.target.checked },
-                                                }))
-                                            }
-                                        />
-                                        <span>{perm.label}</span>
-                                    </label>
-                                ))}
+            <div className="space-y-5">
+                {/* OWNER-ONLY TEAM & PERMISSION MANAGEMENT */}
+                {isOwner && (
+                    <div className="bg-[#161821] border border-emerald-500/20 rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                                <Shield className="w-4 h-4 text-emerald-400" />
+                                <h2 className="text-base font-medium text-white">
+                                    Owner Console · Admin Users &amp; Permissions
+                                </h2>
                             </div>
-                        )}
-
-                        <div className="flex justify-end">
-                            <button
-                                type="submit"
-                                className="bg-[#2563eb] hover:bg-blue-500 text-white font-semibold px-4 py-2 rounded-xl text-xs cursor-pointer"
-                            >
-                                Create User
-                            </button>
+                            <span className="text-[11px] text-[#8e92a4]">
+                                Only Owner accounts can create users or change role permissions
+                            </span>
                         </div>
-                    </form>
 
-                    {/* Managed Users List */}
-                    <ul className="divide-y divide-white/[0.06] rounded-2xl bg-[#1e212e] overflow-hidden">
-                        {(panelUsers || []).map((u) => {
-                            const rowIsOwner = u.role === 'owner';
-                            return (
-                                <li key={u.username} className="p-4 space-y-3">
-                                    <div className="flex flex-wrap items-center justify-between gap-2">
-                                        <div className="flex items-center gap-2">
-                                            <span className="text-sm font-semibold text-white">{u.full_name}</span>
-                                            <span className="text-xs text-[#8e92a4]">@{u.username}</span>
-                                            <span
-                                                className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold uppercase ${rowIsOwner
-                                                    ? 'bg-emerald-500/15 text-emerald-300'
-                                                    : 'bg-blue-500/15 text-blue-300'
-                                                    }`}
-                                            >
-                                                {u.role}
-                                            </span>
-                                        </div>
+                        <form onSubmit={handleCreateUser} className="bg-[#1e212e] rounded-2xl p-4 space-y-3.5">
+                            <div className="text-xs font-medium text-white flex items-center gap-1.5">
+                                <UserPlus className="w-3.5 h-3.5 text-blue-400" />
+                                <span>Add Admin or Owner User</span>
+                            </div>
 
-                                        {u.username !== currentUser.username && (
-                                            <button
-                                                type="button"
-                                                disabled={busyUser === u.username}
-                                                onClick={() => handleToggleUserActive(u.username)}
-                                                className={`px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer ${u.active
-                                                    ? 'bg-emerald-500/15 text-emerald-300'
-                                                    : 'bg-rose-500/15 text-rose-300'
-                                                    }`}
-                                            >
-                                                {u.active ? 'Account Active' : 'Account Disabled'}
-                                            </button>
-                                        )}
-                                    </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                                <input
+                                    required
+                                    placeholder="Username (e.g. ops_lead)"
+                                    value={newUserForm.username}
+                                    onChange={(e) => setNewUserForm({ ...newUserForm, username: e.target.value })}
+                                    className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2 text-xs text-white"
+                                />
+                                <input
+                                    required
+                                    placeholder="Full Name"
+                                    value={newUserForm.full_name}
+                                    onChange={(e) => setNewUserForm({ ...newUserForm, full_name: e.target.value })}
+                                    className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2 text-xs text-white"
+                                />
+                                <input
+                                    required
+                                    type="password"
+                                    minLength={8}
+                                    placeholder="Password (min 8 chars)"
+                                    value={newUserForm.password}
+                                    onChange={(e) => setNewUserForm({ ...newUserForm, password: e.target.value })}
+                                    className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2 text-xs text-white"
+                                />
+                                <select
+                                    value={newUserForm.role}
+                                    onChange={(e) => setNewUserForm({ ...newUserForm, role: e.target.value })}
+                                    className="bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2 text-xs text-white"
+                                >
+                                    <option value="admin">Role: Admin (Custom Perms)</option>
+                                    <option value="owner">Role: Owner (Full Access)</option>
+                                </select>
+                            </div>
 
-                                    {rowIsOwner ? (
-                                        <div className="text-[11px] text-emerald-300/90">
-                                            Unrestricted Owner access across all payouts, exports, backups, and user administration.
-                                        </div>
-                                    ) : (
-                                        <div className="flex flex-wrap gap-2">
-                                            {PERMISSION_ITEMS.map((perm) => {
-                                                const granted = Boolean(u.permissions?.[perm.key]);
-                                                return (
+                            {newUserForm.role === 'admin' && (
+                                <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-[#d6d9e4]">
+                                    {PERMISSION_ITEMS.map((perm) => (
+                                        <label key={perm.key} className="flex items-center gap-1.5 cursor-pointer">
+                                            <input
+                                                type="checkbox"
+                                                checked={Boolean(newUserForm.permissions[perm.key])}
+                                                onChange={(e) =>
+                                                    setNewUserForm((prev) => ({
+                                                        ...prev,
+                                                        permissions: { ...prev.permissions, [perm.key]: e.target.checked },
+                                                    }))
+                                                }
+                                            />
+                                            <span>{perm.label}</span>
+                                        </label>
+                                    ))}
+                                </div>
+                            )}
+
+                            <div className="flex justify-end">
+                                <button
+                                    type="submit"
+                                    className="bg-[#2563eb] hover:bg-blue-500 text-white font-semibold px-4 py-2 rounded-xl text-xs cursor-pointer"
+                                >
+                                    Create User
+                                </button>
+                            </div>
+                        </form>
+
+                        {/* Managed Admin / Owner Users List (Annotators excluded) */}
+                        <ul className="divide-y divide-white/[0.06] rounded-2xl bg-[#1e212e] overflow-hidden">
+                            {adminPanelUsers.map((u) => {
+                                const rowIsOwner = u.role === 'owner';
+                                const isSelf = u.username === currentUser.username;
+                                return (
+                                    <li key={u.username} className="p-4 space-y-3">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <div className="flex items-center gap-2">
+                                                <span className="text-sm font-semibold text-white">{u.full_name}</span>
+                                                <span className="text-xs text-[#8e92a4]">@{u.username}</span>
+                                                <span
+                                                    className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold uppercase ${rowIsOwner
+                                                        ? 'bg-emerald-500/15 text-emerald-300'
+                                                        : 'bg-blue-500/15 text-blue-300'
+                                                        }`}
+                                                >
+                                                    {u.role}
+                                                </span>
+                                            </div>
+
+                                            {!isSelf && (
+                                                <div className="flex items-center gap-2">
                                                     <button
-                                                        key={perm.key}
                                                         type="button"
                                                         disabled={busyUser === u.username}
-                                                        onClick={() => handleToggleUserPermission(u, perm.key)}
-                                                        className={`px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer transition ${granted
-                                                            ? 'bg-blue-500/20 text-blue-200 border border-blue-500/30'
-                                                            : 'bg-[#12141c] text-[#8e92a4] border border-white/[0.06]'
+                                                        onClick={() => handleToggleUserActive(u.username)}
+                                                        className={`px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer ${u.active
+                                                            ? 'bg-emerald-500/15 text-emerald-300'
+                                                            : 'bg-rose-500/15 text-rose-300'
                                                             }`}
                                                     >
-                                                        {perm.label}: {granted ? 'Allowed' : 'Restricted'}
+                                                        {u.active ? 'Account Active' : 'Account Disabled'}
                                                     </button>
-                                                );
-                                            })}
+                                                    {!rowIsOwner && (
+                                                        <button
+                                                            type="button"
+                                                            disabled={busyUser === u.username}
+                                                            onClick={() => requestDeleteAdminUser(u)}
+                                                            className="px-2.5 py-1 rounded-full bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                                                        >
+                                                            <Trash2 className="w-3 h-3" /> Delete
+                                                        </button>
+                                                    )}
+                                                </div>
+                                            )}
                                         </div>
-                                    )}
+
+                                        {rowIsOwner ? (
+                                            <div className="text-[11px] text-emerald-300/90">
+                                                Unrestricted Owner access across all payouts, exports, backups, and user administration.
+                                            </div>
+                                        ) : (
+                                            <div className="flex flex-wrap gap-2">
+                                                {PERMISSION_ITEMS.map((perm) => {
+                                                    const granted = Boolean(u.permissions?.[perm.key]);
+                                                    return (
+                                                        <button
+                                                            key={perm.key}
+                                                            type="button"
+                                                            disabled={busyUser === u.username}
+                                                            onClick={() => handleToggleUserPermission(u, perm.key)}
+                                                            className={`px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer transition ${granted
+                                                                ? 'bg-blue-500/20 text-blue-200 border border-blue-500/30'
+                                                                : 'bg-[#12141c] text-[#8e92a4] border border-white/[0.06]'
+                                                                }`}
+                                                        >
+                                                            {perm.label}: {granted ? 'Allowed' : 'Restricted'}
+                                                        </button>
+                                                    );
+                                                })}
+                                            </div>
+                                        )}
+                                    </li>
+                                );
+                            })}
+
+                            {adminPanelUsers.length === 0 && (
+                                <li className="p-6 text-center text-xs text-[#8e92a4]">
+                                    No admin or owner accounts found.
+                                </li>
+                            )}
+                        </ul>
+                    </div>
+                )}
+
+                {/* Export & Backup Cards (Guarded by export_and_backup permission) */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5">
+                    <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h2 className="text-base font-medium text-white">
+                                Deliverable Export (Project #{projectId})
+                            </h2>
+                            {canExportOrBackup ? (
+                                <button
+                                    type="button"
+                                    onClick={onExport}
+                                    className="bg-[#2563eb] hover:bg-blue-500 text-white font-semibold px-4 py-1.5 rounded-full text-xs cursor-pointer"
+                                >
+                                    Export JSONL
+                                </button>
+                            ) : (
+                                <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 bg-amber-500/10 px-3 py-1 rounded-full">
+                                    <Lock className="w-3 h-3" /> Owner / Export Perm Required
+                                </span>
+                            )}
+                        </div>
+                        {exportResult && (
+                            <div className="bg-[#0e1016] border border-white/[0.06] rounded-2xl p-3.5 text-xs space-y-1.5">
+                                <div className="flex items-center justify-between">
+                                    <span className="text-[#8e92a4]">Exported Rows</span>
+                                    <span className="font-semibold text-emerald-400">{exportResult.exported_count}</span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[#8e92a4] shrink-0">File</span>
+                                    <span className="font-mono text-[11px] text-[#c5c9d6] truncate">
+                                        {exportResult.file_path}
+                                    </span>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+
+                    <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h2 className="text-base font-medium text-white">SQLite Backup Snapshot</h2>
+                            {canExportOrBackup ? (
+                                <button
+                                    type="button"
+                                    onClick={onBackup}
+                                    className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-4 py-1.5 rounded-full text-xs cursor-pointer"
+                                >
+                                    Run Backup
+                                </button>
+                            ) : (
+                                <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 bg-amber-500/10 px-3 py-1 rounded-full">
+                                    <Lock className="w-3 h-3" /> Owner / Backup Perm Required
+                                </span>
+                            )}
+                        </div>
+                        {backupResult && (
+                            <div className="bg-[#0e1016] border border-white/[0.06] rounded-2xl p-3.5 text-xs space-y-1.5">
+                                <div className="flex items-center justify-between">
+                                    <span className="text-[#8e92a4]">Status</span>
+                                    <span className="font-semibold text-emerald-400 uppercase">
+                                        {backupResult.status || 'ok'}
+                                    </span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[#8e92a4] shrink-0">Snapshot Path</span>
+                                    <span className="font-mono text-[11px] text-[#c5c9d6] truncate">
+                                        {backupResult.backup_path}
+                                    </span>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                </div>
+
+                {/* Audit Trail */}
+                <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3">
+                    <h2 className="text-base font-medium text-white">Audit Trail ({auditLogs.length})</h2>
+                    <ul className="space-y-2 max-h-96 overflow-y-auto">
+                        {auditLogs.map((log) => {
+                            const detailObj = parseDetails(log.details);
+                            const entries = Object.entries(detailObj);
+                            return (
+                                <li
+                                    key={log.id}
+                                    className="bg-[#1e212e] rounded-2xl p-3.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                                >
+                                    <div className="min-w-0 space-y-1.5">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            <span className="px-2.5 py-0.5 rounded-full bg-blue-500/15 text-blue-300 font-medium text-[11px]">
+                                                {formatEventTitle(log.event_type)}
+                                            </span>
+                                            <span className="text-[11px] text-[#8e92a4]">by {log.actor}</span>
+                                        </div>
+                                        <p className="text-xs text-[#e2e5f0]">
+                                            {formatAuditSummary(log.event_type, detailObj)}
+                                        </p>
+                                        {entries.length > 0 && (
+                                            <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                                {entries.map(([key, val]) => (
+                                                    <span
+                                                        key={key}
+                                                        className="bg-[#12141c] border border-white/[0.06] rounded-lg px-2 py-0.5 text-[11px] text-[#c5c9d6]"
+                                                    >
+                                                        <span className="text-[#8e92a4]">{key.replace(/_/g, ' ')}:</span>{' '}
+                                                        <span className="font-mono text-white">
+                                                            {typeof val === 'object' ? JSON.stringify(val) : String(val)}
+                                                        </span>
+                                                    </span>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                    <span className="text-[11px] text-[#8e92a4] shrink-0">
+                                        {formatTimestamp(log.created_at)}
+                                    </span>
                                 </li>
                             );
                         })}
                     </ul>
                 </div>
-            )}
-
-            {/* Export & Backup Cards (Guarded by export_and_backup permission) */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5">
-                <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h2 className="text-base font-medium text-white">
-                            Deliverable Export (Project #{projectId})
-                        </h2>
-                        {canExportOrBackup ? (
-                            <button
-                                type="button"
-                                onClick={onExport}
-                                className="bg-[#2563eb] hover:bg-blue-500 text-white font-semibold px-4 py-1.5 rounded-full text-xs cursor-pointer"
-                            >
-                                Export JSONL
-                            </button>
-                        ) : (
-                            <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 bg-amber-500/10 px-3 py-1 rounded-full">
-                                <Lock className="w-3 h-3" /> Owner / Export Perm Required
-                            </span>
-                        )}
-                    </div>
-                    {exportResult && (
-                        <div className="bg-[#0e1016] border border-white/[0.06] rounded-2xl p-3.5 text-xs space-y-1.5">
-                            <div className="flex items-center justify-between">
-                                <span className="text-[#8e92a4]">Exported Rows</span>
-                                <span className="font-semibold text-emerald-400">{exportResult.exported_count}</span>
-                            </div>
-                            <div className="flex items-center justify-between gap-2">
-                                <span className="text-[#8e92a4] shrink-0">File</span>
-                                <span className="font-mono text-[11px] text-[#c5c9d6] truncate">
-                                    {exportResult.file_path}
-                                </span>
-                            </div>
-                        </div>
-                    )}
-                </div>
-
-                <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h2 className="text-base font-medium text-white">SQLite Backup Snapshot</h2>
-                        {canExportOrBackup ? (
-                            <button
-                                type="button"
-                                onClick={onBackup}
-                                className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-4 py-1.5 rounded-full text-xs cursor-pointer"
-                            >
-                                Run Backup
-                            </button>
-                        ) : (
-                            <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 bg-amber-500/10 px-3 py-1 rounded-full">
-                                <Lock className="w-3 h-3" /> Owner / Backup Perm Required
-                            </span>
-                        )}
-                    </div>
-                    {backupResult && (
-                        <div className="bg-[#0e1016] border border-white/[0.06] rounded-2xl p-3.5 text-xs space-y-1.5">
-                            <div className="flex items-center justify-between">
-                                <span className="text-[#8e92a4]">Status</span>
-                                <span className="font-semibold text-emerald-400 uppercase">
-                                    {backupResult.status || 'ok'}
-                                </span>
-                            </div>
-                            <div className="flex items-center justify-between gap-2">
-                                <span className="text-[#8e92a4] shrink-0">Snapshot Path</span>
-                                <span className="font-mono text-[11px] text-[#c5c9d6] truncate">
-                                    {backupResult.backup_path}
-                                </span>
-                            </div>
-                        </div>
-                    )}
-                </div>
             </div>
-
-            {/* Audit Trail */}
-            <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3">
-                <h2 className="text-base font-medium text-white">Audit Trail ({auditLogs.length})</h2>
-                <ul className="space-y-2 max-h-96 overflow-y-auto">
-                    {auditLogs.map((log) => {
-                        const detailObj = parseDetails(log.details);
-                        const entries = Object.entries(detailObj);
-                        return (
-                            <li
-                                key={log.id}
-                                className="bg-[#1e212e] rounded-2xl p-3.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-                            >
-                                <div className="min-w-0 space-y-1.5">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                        <span className="px-2.5 py-0.5 rounded-full bg-blue-500/15 text-blue-300 font-medium text-[11px]">
-                                            {formatEventTitle(log.event_type)}
-                                        </span>
-                                        <span className="text-[11px] text-[#8e92a4]">by {log.actor}</span>
-                                    </div>
-                                    <p className="text-xs text-[#e2e5f0]">
-                                        {formatAuditSummary(log.event_type, detailObj)}
-                                    </p>
-                                    {entries.length > 0 && (
-                                        <div className="flex flex-wrap gap-1.5 pt-0.5">
-                                            {entries.map(([key, val]) => (
-                                                <span
-                                                    key={key}
-                                                    className="bg-[#12141c] border border-white/[0.06] rounded-lg px-2 py-0.5 text-[11px] text-[#c5c9d6]"
-                                                >
-                                                    <span className="text-[#8e92a4]">{key.replace(/_/g, ' ')}:</span>{' '}
-                                                    <span className="font-mono text-white">
-                                                        {typeof val === 'object' ? JSON.stringify(val) : String(val)}
-                                                    </span>
-                                                </span>
-                                            ))}
-                                        </div>
-                                    )}
-                                </div>
-                                <span className="text-[11px] text-[#8e92a4] shrink-0">
-                                    {formatTimestamp(log.created_at)}
-                                </span>
-                            </li>
-                        );
-                    })}
-                </ul>
-            </div>
-        </div>
+        </>
     );
 }

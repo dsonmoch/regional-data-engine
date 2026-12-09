@@ -51,7 +51,7 @@ DEFAULT_PII_PATTERNS: list[dict[str, str]] = [
 class LoginRequest(BaseModel):
     username: str
     password: str
-    portal: str | None = None
+    portal: str | None = None  # "ops" | "studio" | None
 
 
 class CreateUserRequest(BaseModel):
@@ -101,6 +101,15 @@ class AssignProjectUsersRequest(BaseModel):
     user_ids: list[int] = Field(..., min_length=1)
 
 
+class CreateDataSourceRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    provider: str = Field(..., min_length=1)  # "s3" | "google_drive" | "local_folder" | "url"
+    source_uri: str = Field(..., min_length=1)
+    file_format: str = Field(default="auto")  # "auto" | "jsonl" | "json" | "csv" | "txt" | "audio_files"
+    auto_sync_enabled: bool = True
+    poll_interval_minutes: int = Field(default=15, ge=1, le=1440)
+
+
 class TaskImportItem(BaseModel):
     external_ref: str = ""
     payload: dict[str, Any] | None = None
@@ -108,6 +117,10 @@ class TaskImportItem(BaseModel):
     prompt: str | None = None
     response_a: str | None = None
     response_b: str | None = None
+    audio_url: str | None = None
+    pre_transcript: str | None = None
+    image_url: str | None = None
+    video_url: str | None = None
     is_golden: bool = False
     expected_label: str | None = None
     required_overlap: int | None = None
@@ -171,16 +184,21 @@ class ChangePasswordRequest(BaseModel):
 
 class DeliverableRecord(BaseModel):
     task_id: int
-    text: str = Field(..., min_length=1)
+    external_ref: str = ""
+    text: str = ""
+    audio_url: str | None = None
+    image_url: str | None = None
+    video_url: str | None = None
+    transcript: str | None = None
     label: str = Field(..., min_length=1)
     submitted_at: str
 
-    @field_validator("text", "label")
+    @field_validator("label")
     @classmethod
     def strip_non_empty(cls, v: str) -> str:
         trimmed = v.strip()
         if not trimmed:
-            raise ValueError("Field cannot be empty or whitespace")
+            raise ValueError("Label cannot be empty or whitespace")
         return trimmed
 
 
@@ -293,6 +311,8 @@ def _load_optional_pii_patterns(project_id: int) -> list[dict[str, str]]:
 
 
 def _scan_unredacted_pii(text: str, patterns: list[dict[str, str]]) -> list[str]:
+    if not text:
+        return []
     active_patterns = patterns or DEFAULT_PII_PATTERNS
     hits: list[str] = []
     for idx, rule in enumerate(active_patterns):
@@ -315,12 +335,18 @@ def _validate_and_prepare_export(
     for row in records:
         try:
             item = DeliverableRecord(**row)
+            has_content = bool(
+                item.text.strip() or item.audio_url or item.image_url or item.video_url
+            )
+            if not has_content:
+                raise ValueError("Task has no text or media URL")
             if allowed is not None and item.label not in allowed:
                 raise ValueError(f"Label '{item.label}' not in allowed project labels")
-            pii_hits = _scan_unredacted_pii(item.text, pii_patterns)
-            if pii_hits:
-                raise ValueError(f"Potential unredacted PII matched: {', '.join(pii_hits)}")
-            payload = item.model_dump()
+            for field_val in (item.text, item.transcript or ""):
+                pii_hits = _scan_unredacted_pii(field_val, pii_patterns)
+                if pii_hits:
+                    raise ValueError(f"Potential unredacted PII matched: {', '.join(pii_hits)}")
+            payload = item.model_dump(exclude_none=True)
             validated_rows.append(payload)
             label_counts[item.label] += 1
         except Exception as exc:
@@ -341,6 +367,7 @@ async def _background_maintenance_loop():
         await asyncio.sleep(300)
         tick += 1
         try:
+            repo.run_due_auto_syncs()
             if tick % 288 == 0:
                 backup_sqlite_db()
         except Exception as exc:
@@ -507,7 +534,28 @@ def reset_user_password(
     return {"status": "password_reset", "user": updated}
 
 
-# -------------------- Internal Console: Projects, Tasks & QA --------------------
+@app.delete("/auth/users/{username}")
+def delete_user_account(
+    username: str,
+    owner: dict[str, Any] = Depends(require_owner),
+) -> dict[str, Any]:
+    if username.strip().lower() == owner["username"]:
+        raise HTTPException(status_code=400, detail="Cannot delete your own owner account")
+    try:
+        res = repo.delete_user(username=username)
+    except ValueError as exc:
+        status_code = 404 if "not found" in str(exc).lower() else 400
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+    repo.log_audit(
+        event_type="user_deleted",
+        actor=owner["username"],
+        details={"username": res["username"], "role": res["role"]},
+    )
+    return res
+
+
+# -------------------- Internal Console: Projects, Sources, Tasks & QA --------------------
 @app.get("/projects")
 def list_projects(_staff: dict[str, Any] = Depends(require_staff)) -> dict[str, Any]:
     return {"projects": repo.list_projects()}
@@ -534,6 +582,25 @@ def create_project(
         details={"project_id": proj["id"], "name": proj["name"]},
     )
     return {"status": "created", "project": proj}
+
+
+@app.delete("/projects/{project_id}")
+def delete_project(
+    project_id: int,
+    user: dict[str, Any] = Depends(require_permission("manage_projects")),
+) -> dict[str, Any]:
+    try:
+        res = repo.delete_project(project_id=project_id)
+    except ValueError as exc:
+        status_code = 404 if "not found" in str(exc).lower() else 400
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+    repo.log_audit(
+        event_type="project_deleted",
+        actor=user["username"],
+        details={"project_id": project_id, "name": res["name"]},
+    )
+    return res
 
 
 @app.get("/projects/{project_id}/assignments")
@@ -568,6 +635,105 @@ def assign_project_users(
     }
 
 
+@app.delete("/projects/{project_id}/assignments/{user_id}")
+def delete_project_assignment(
+    project_id: int,
+    user_id: int,
+    user: dict[str, Any] = Depends(require_permission("manage_projects")),
+) -> dict[str, Any]:
+    if not repo.get_project(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    removed = repo.remove_project_assignment(project_id=project_id, user_id=user_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+    repo.log_audit(
+        event_type="project_user_unassigned",
+        actor=user["username"],
+        details={"project_id": project_id, "user_id": user_id},
+    )
+    return {
+        "status": "removed",
+        "project_id": project_id,
+        "user_id": user_id,
+        "assignments": repo.list_project_assignments(project_id),
+    }
+
+
+@app.get("/projects/{project_id}/sources")
+def list_project_sources(
+    project_id: int, _staff: dict[str, Any] = Depends(require_staff)
+) -> dict[str, Any]:
+    if not repo.get_project(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    return {"project_id": project_id, "sources": repo.list_data_sources(project_id=project_id)}
+
+
+@app.post("/projects/{project_id}/sources")
+def create_project_source(
+    project_id: int,
+    req: CreateDataSourceRequest,
+    user: dict[str, Any] = Depends(require_permission("manage_projects")),
+) -> dict[str, Any]:
+    if not repo.get_project(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        src = repo.create_data_source(
+            project_id=project_id,
+            name=req.name,
+            provider=req.provider,
+            source_uri=req.source_uri,
+            file_format=req.file_format,
+            auto_sync_enabled=req.auto_sync_enabled,
+            poll_interval_minutes=req.poll_interval_minutes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    repo.log_audit(
+        event_type="data_source_created",
+        actor=user["username"],
+        details={
+            "project_id": project_id,
+            "source_id": src["id"],
+            "provider": src["provider"],
+            "file_format": src.get("file_format", req.file_format),
+            "source_uri": src["source_uri"],
+        },
+    )
+    return {"status": "created", "source": src}
+
+
+@app.post("/sources/{source_id}/sync")
+def sync_source_now(
+    source_id: int,
+    user: dict[str, Any] = Depends(require_permission("manage_projects")),
+) -> dict[str, Any]:
+    try:
+        return repo.sync_data_source(source_id=source_id, actor=user["username"])
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/sources/{source_id}")
+def delete_source(
+    source_id: int,
+    user: dict[str, Any] = Depends(require_permission("manage_projects")),
+) -> dict[str, Any]:
+    try:
+        res = repo.delete_data_source(source_id=source_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    repo.log_audit(
+        event_type="data_source_deleted",
+        actor=user["username"],
+        details={"source_id": source_id, "name": res["name"]},
+    )
+    return res
+
+
 @app.post("/projects/{project_id}/tasks/import")
 def import_project_tasks(
     project_id: int,
@@ -589,6 +755,14 @@ def import_project_tasks(
             payload["response_a"] = item.response_a
         if item.response_b is not None and "response_b" not in payload:
             payload["response_b"] = item.response_b
+        if item.audio_url is not None and "audio_url" not in payload:
+            payload["audio_url"] = item.audio_url
+        if item.pre_transcript is not None and "pre_transcript" not in payload:
+            payload["pre_transcript"] = item.pre_transcript
+        if item.image_url is not None and "image_url" not in payload:
+            payload["image_url"] = item.image_url
+        if item.video_url is not None and "video_url" not in payload:
+            payload["video_url"] = item.video_url
 
         normalized.append(
             {
@@ -611,6 +785,26 @@ def import_project_tasks(
         details={"project_id": project_id, "imported_count": inserted},
     )
     return {"status": "imported", "project_id": project_id, "imported_count": inserted}
+
+
+@app.delete("/projects/{project_id}/tasks/{task_id}")
+def delete_project_task(
+    project_id: int,
+    task_id: int,
+    user: dict[str, Any] = Depends(require_permission("manage_projects")),
+) -> dict[str, Any]:
+    try:
+        res = repo.delete_task(project_id=project_id, task_id=task_id)
+    except ValueError as exc:
+        status_code = 404 if "not found" in str(exc).lower() else 400
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
+    repo.log_audit(
+        event_type="task_deleted",
+        actor=user["username"],
+        details={"project_id": project_id, "task_id": task_id},
+    )
+    return res
 
 
 @app.get("/qa/adjudication")
@@ -705,6 +899,27 @@ def update_annotator_compliance(
         details={"username": updated["username"]},
     )
     return {"status": "updated", "annotator": updated}
+
+
+@app.delete("/annotators/{username}")
+def delete_annotator(
+    username: str,
+    user: dict[str, Any] = Depends(require_permission("manage_annotators")),
+) -> dict[str, Any]:
+    target = repo.get_user_by_username(username)
+    if not target or target.get("role") != "annotator":
+        raise HTTPException(status_code=404, detail="Annotator not found")
+    try:
+        res = repo.delete_user(username=username)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    repo.log_audit(
+        event_type="annotator_deleted",
+        actor=user["username"],
+        details={"username": res["username"]},
+    )
+    return res
 
 
 @app.get("/payouts/unpaid")
@@ -988,3 +1203,31 @@ def admin_ui(request: Request):
         )
 
     return FileResponse(Path(__file__).resolve().parent / "static" / "admin_ui.html")
+
+@app.put("/projects/{project_id}")
+def update_project(
+    project_id: int,
+    req: ProjectCreateRequest,
+    user: dict[str, Any] = Depends(require_permission("manage_projects")),
+) -> dict[str, Any]:
+    try:
+        proj = repo.update_project(
+            project_id=project_id,
+            name=req.name,
+            client_name=req.client_name,
+            task_type=req.task_type,
+            guidelines_md=req.guidelines_md,
+            labels=req.labels,
+            rate_per_task_inr=req.rate_per_task_inr,
+            min_golden_accuracy_pct=req.min_golden_accuracy_pct,
+            overlap_count=req.overlap_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    repo.log_audit(
+        event_type="project_updated",
+        actor=user["username"],
+        details={"project_id": proj["id"], "name": proj["name"]},
+    )
+    return {"status": "updated", "project": proj}

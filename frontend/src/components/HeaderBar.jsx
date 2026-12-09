@@ -1,4 +1,4 @@
-import { LogOut, Plus, RefreshCw, Shield, Sparkles } from 'lucide-react';
+import { LogOut, RefreshCw, Shield, Sparkles } from 'lucide-react';
 
 export const NAV_ITEMS = [
     { id: 'overview', label: 'Overview' },
@@ -20,10 +20,6 @@ export default function HeaderBar({
     onLogout,
     activeTab,
     setActiveTab,
-    projectId,
-    setProjectId,
-    projects = [],
-    onNewProject,
     serverStatus,
     onRefresh,
     loading,
@@ -47,33 +43,6 @@ export default function HeaderBar({
 
                     {/* Mobile Controls */}
                     <div className="flex items-center gap-2 lg:hidden">
-                        <select
-                            value={projectId}
-                            onChange={(e) => setProjectId(Number(e.target.value))}
-                            className="max-w-[140px] bg-[#161821] border border-white/[0.06] rounded-full px-3 py-1.5 text-xs font-semibold text-white focus:outline-none truncate"
-                        >
-                            {projects.length > 0 ? (
-                                projects.map((p) => (
-                                    <option key={p.id} value={p.id} className="bg-[#161821] text-white">
-                                        #{p.id} {p.name}
-                                    </option>
-                                ))
-                            ) : (
-                                <option value={projectId} className="bg-[#161821] text-white">
-                                    Project #{projectId}
-                                </option>
-                            )}
-                        </select>
-
-                        <button
-                            type="button"
-                            onClick={onNewProject}
-                            title="New Project"
-                            className="w-9 h-9 rounded-full bg-[#2563eb] hover:bg-blue-500 flex items-center justify-center text-white cursor-pointer transition shrink-0"
-                        >
-                            <Plus className="w-4 h-4" />
-                        </button>
-
                         <button
                             type="button"
                             onClick={onRefresh}
@@ -115,36 +84,6 @@ export default function HeaderBar({
 
                 {/* Desktop Controls */}
                 <div className="hidden lg:flex items-center gap-2">
-                    <div className="flex items-center gap-2 bg-[#161821] border border-white/[0.06] rounded-full pl-3.5 pr-2.5 py-1.5">
-                        <span className="text-[11px] text-[#8e92a4]">Project</span>
-                        <select
-                            value={projectId}
-                            onChange={(e) => setProjectId(Number(e.target.value))}
-                            className="max-w-[190px] bg-transparent text-xs font-semibold text-white focus:outline-none cursor-pointer truncate"
-                        >
-                            {projects.length > 0 ? (
-                                projects.map((p) => (
-                                    <option key={p.id} value={p.id} className="bg-[#161821] text-white">
-                                        #{p.id} {p.name}
-                                    </option>
-                                ))
-                            ) : (
-                                <option value={projectId} className="bg-[#161821] text-white">
-                                    #{projectId} (No projects)
-                                </option>
-                            )}
-                        </select>
-                    </div>
-
-                    <button
-                        type="button"
-                        onClick={onNewProject}
-                        className="px-3 py-1.5 rounded-full bg-[#2563eb] hover:bg-blue-500 flex items-center gap-1 text-xs font-semibold text-white cursor-pointer transition"
-                    >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>New Project</span>
-                    </button>
-
                     <button
                         type="button"
                         onClick={onRefresh}

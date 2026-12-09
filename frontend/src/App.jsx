@@ -350,10 +350,6 @@ export default function App() {
         onLogout={handleLogout}
         activeTab={activeTab}
         setActiveTab={setActiveTab}
-        projectId={projectId}
-        setProjectId={setProjectId}
-        projects={projects}
-        onNewProject={handleStartNewProject}
         serverStatus={serverStatus}
         onRefresh={refreshAllData}
         loading={loading}
@@ -404,7 +400,6 @@ export default function App() {
             setProjectId={setProjectId}
             projects={projects}
             workspacesData={workspacesData}
-            newProjectTrigger={newProjectTrigger}
             onRefreshProjects={loadProjectsAndArgilla}
             onRefreshOverview={loadOverviewAndQa}
             notify={notify}
