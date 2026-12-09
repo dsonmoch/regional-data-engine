@@ -151,8 +151,6 @@ def init_db(db_path: str | None = None) -> None:
                 created_at TEXT NOT NULL
             );
 
-<<<<<<< HEAD
-=======
             CREATE TABLE IF NOT EXISTS data_sources (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 project_id INTEGER NOT NULL,
@@ -184,7 +182,6 @@ def init_db(db_path: str | None = None) -> None:
 
             CREATE INDEX IF NOT EXISTS idx_data_sources_project ON data_sources(project_id);
             CREATE INDEX IF NOT EXISTS idx_ingested_files_source ON ingested_source_files(source_id);
->>>>>>> Integrating-Annotator-Dashboard
             CREATE INDEX IF NOT EXISTS idx_tasks_project_status ON tasks(project_id, status);
             CREATE INDEX IF NOT EXISTS idx_annotations_project_user ON annotations(project_id, user_id);
             CREATE INDEX IF NOT EXISTS idx_annotations_payout_status ON annotations(payout_status);
