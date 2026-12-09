@@ -6,15 +6,10 @@ import hmac
 import json
 import os
 import secrets
-<<<<<<< HEAD
-from typing import Any
-
-=======
 from threading import Lock
 from typing import Any
 
 from app.connectors import fetch_source_files, parse_records_from_text, resolve_media_url
->>>>>>> Integrating-Annotator-Dashboard
 from app.db import get_conn, init_db
 
 ALL_PERMISSIONS: tuple[str, ...] = (
@@ -89,11 +84,6 @@ class Repository:
     def __init__(self, db_path: str | None = None) -> None:
         self.db_path = db_path or os.getenv("DB_PATH", "data/operations.db")
         init_db(self.db_path)
-<<<<<<< HEAD
-
-    def _conn(self):
-        return get_conn(self.db_path)
-=======
         self._sync_locks_guard = Lock()
         self._sync_locks: dict[int, Lock] = {}
 
@@ -105,7 +95,6 @@ class Repository:
             if source_id not in self._sync_locks:
                 self._sync_locks[source_id] = Lock()
             return self._sync_locks[source_id]
->>>>>>> Integrating-Annotator-Dashboard
 
     @staticmethod
     def _serialize_user(row: Any, include_hash: bool = False) -> dict[str, Any]:
@@ -515,8 +504,6 @@ class Repository:
                 for r in rows
             ]
 
-<<<<<<< HEAD
-=======
     # -------------------- Data Sources & Auto-Sync --------------------
     def create_data_source(
         self,
@@ -906,7 +893,6 @@ class Repository:
             "role": target["role"],
         }
 
->>>>>>> Integrating-Annotator-Dashboard
     # -------------------- Tasks, Leases & Annotations --------------------
     def import_tasks(
         self,
@@ -1011,9 +997,6 @@ class Repository:
             )
 
             task = dict(row)
-<<<<<<< HEAD
-            task["payload"] = json.loads(task.pop("payload_json"))
-=======
             payload = json.loads(task.pop("payload_json"))
             for media_key in ("audio_url", "image_url", "video_url"):
                 if isinstance(payload.get(media_key), str) and payload[media_key].strip():
@@ -1022,7 +1005,6 @@ class Repository:
                     except Exception:
                         pass
             task["payload"] = payload
->>>>>>> Integrating-Annotator-Dashboard
             task["is_golden"] = bool(task["is_golden"])
             task.pop("expected_label", None)
             task["leased_until"] = lease_until
@@ -1511,9 +1493,6 @@ class Repository:
                     t.payload_json,
                     t.final_label AS label,
                     t.status AS task_status,
-<<<<<<< HEAD
-                    MAX(a.submitted_at) AS submitted_at
-=======
                     MAX(a.submitted_at) AS submitted_at,
                     (
                         SELECT a2.notes
@@ -1522,7 +1501,6 @@ class Repository:
                         ORDER BY a2.id DESC
                         LIMIT 1
                     ) AS transcript
->>>>>>> Integrating-Annotator-Dashboard
                 FROM tasks t
                 LEFT JOIN annotations a ON a.task_id = t.id
                 WHERE t.project_id = ?
@@ -1539,10 +1517,6 @@ class Repository:
                 payload = json.loads(item.pop("payload_json", "{}") or "{}")
                 item["payload"] = payload
                 item["text"] = payload.get("text") or payload.get("prompt") or ""
-<<<<<<< HEAD
-                out.append(item)
-            return out
-=======
                 if payload.get("audio_url"):
                     item["audio_url"] = payload["audio_url"]
                 if payload.get("image_url"):
@@ -1599,4 +1573,3 @@ class Repository:
         updated = self.get_project(project_id)
         assert updated is not None
         return updated
->>>>>>> Integrating-Annotator-Dashboard

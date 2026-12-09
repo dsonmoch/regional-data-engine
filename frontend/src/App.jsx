@@ -22,10 +22,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState(() => getApiConfig().user);
   const [activeTab, setActiveTab] = useState('overview');
   const [projectId, setProjectId] = useState(1);
-<<<<<<< HEAD
-=======
   const [newProjectTrigger, setNewProjectTrigger] = useState(0);
->>>>>>> Integrating-Annotator-Dashboard
   const [statusBanner, setStatusBanner] = useState(null);
   const [loading, setLoading] = useState(false);
   const [serverStatus, setServerStatus] = useState(null);
@@ -135,10 +132,7 @@ export default function App() {
       users: (annRes.annotators || []).map((a) => ({
         id: a.id,
         username: a.username,
-<<<<<<< HEAD
-=======
         full_name: a.full_name,
->>>>>>> Integrating-Annotator-Dashboard
         role: a.role || 'annotator',
         workspaces: [],
       })),
@@ -308,13 +302,6 @@ export default function App() {
             window.history.pushState({}, '', '/studio');
             setRouteMode('studio');
           }}
-<<<<<<< HEAD
-          onBackToOps={() => {
-            window.history.pushState({}, '', '/');
-            setRouteMode('ops');
-          }}
-=======
->>>>>>> Integrating-Annotator-Dashboard
         />
       );
     }

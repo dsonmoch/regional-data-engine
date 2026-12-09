@@ -99,8 +99,6 @@ class ProjectCreateRequest(BaseModel):
 
 class AssignProjectUsersRequest(BaseModel):
     user_ids: list[int] = Field(..., min_length=1)
-<<<<<<< HEAD
-=======
 
 
 class CreateDataSourceRequest(BaseModel):
@@ -110,7 +108,6 @@ class CreateDataSourceRequest(BaseModel):
     file_format: str = Field(default="auto")  # "auto" | "jsonl" | "json" | "csv" | "txt" | "audio_files"
     auto_sync_enabled: bool = True
     poll_interval_minutes: int = Field(default=15, ge=1, le=1440)
->>>>>>> Integrating-Annotator-Dashboard
 
 
 class TaskImportItem(BaseModel):
@@ -120,13 +117,10 @@ class TaskImportItem(BaseModel):
     prompt: str | None = None
     response_a: str | None = None
     response_b: str | None = None
-<<<<<<< HEAD
-=======
     audio_url: str | None = None
     pre_transcript: str | None = None
     image_url: str | None = None
     video_url: str | None = None
->>>>>>> Integrating-Annotator-Dashboard
     is_golden: bool = False
     expected_label: str | None = None
     required_overlap: int | None = None
@@ -341,14 +335,6 @@ def _validate_and_prepare_export(
     for row in records:
         try:
             item = DeliverableRecord(**row)
-<<<<<<< HEAD
-            if allowed is not None and item.label not in allowed:
-                raise ValueError(f"Label '{item.label}' not in allowed project labels")
-            pii_hits = _scan_unredacted_pii(item.text, pii_patterns)
-            if pii_hits:
-                raise ValueError(f"Potential unredacted PII matched: {', '.join(pii_hits)}")
-            payload = item.model_dump()
-=======
             has_content = bool(
                 item.text.strip() or item.audio_url or item.image_url or item.video_url
             )
@@ -361,7 +347,6 @@ def _validate_and_prepare_export(
                 if pii_hits:
                     raise ValueError(f"Potential unredacted PII matched: {', '.join(pii_hits)}")
             payload = item.model_dump(exclude_none=True)
->>>>>>> Integrating-Annotator-Dashboard
             validated_rows.append(payload)
             label_counts[item.label] += 1
         except Exception as exc:
@@ -382,10 +367,7 @@ async def _background_maintenance_loop():
         await asyncio.sleep(300)
         tick += 1
         try:
-<<<<<<< HEAD
-=======
             repo.run_due_auto_syncs()
->>>>>>> Integrating-Annotator-Dashboard
             if tick % 288 == 0:
                 backup_sqlite_db()
         except Exception as exc:
@@ -430,13 +412,6 @@ def login(req: LoginRequest) -> dict[str, Any]:
 
     clean_user = repo.get_user_by_id(int(user["id"]))
     assert clean_user is not None
-<<<<<<< HEAD
-    token = create_session_token(clean_user["username"], clean_user["role"])
-    repo.log_audit(
-        event_type="user_login",
-        actor=clean_user["username"],
-        details={"role": clean_user["role"]},
-=======
     role = clean_user["role"]
 
     if req.portal == "ops" and role not in ("owner", "admin"):
@@ -455,7 +430,6 @@ def login(req: LoginRequest) -> dict[str, Any]:
         event_type="user_login",
         actor=clean_user["username"],
         details={"role": role, "portal": req.portal or "unspecified"},
->>>>>>> Integrating-Annotator-Dashboard
     )
     return {"access_token": token, "user": clean_user}
 
@@ -560,9 +534,6 @@ def reset_user_password(
     return {"status": "password_reset", "user": updated}
 
 
-<<<<<<< HEAD
-# -------------------- Internal Console: Projects, Tasks & QA --------------------
-=======
 @app.delete("/auth/users/{username}")
 def delete_user_account(
     username: str,
@@ -585,7 +556,6 @@ def delete_user_account(
 
 
 # -------------------- Internal Console: Projects, Sources, Tasks & QA --------------------
->>>>>>> Integrating-Annotator-Dashboard
 @app.get("/projects")
 def list_projects(_staff: dict[str, Any] = Depends(require_staff)) -> dict[str, Any]:
     return {"projects": repo.list_projects()}
@@ -614,8 +584,6 @@ def create_project(
     return {"status": "created", "project": proj}
 
 
-<<<<<<< HEAD
-=======
 @app.delete("/projects/{project_id}")
 def delete_project(
     project_id: int,
@@ -635,7 +603,6 @@ def delete_project(
     return res
 
 
->>>>>>> Integrating-Annotator-Dashboard
 @app.get("/projects/{project_id}/assignments")
 def get_project_assignments(
     project_id: int, _staff: dict[str, Any] = Depends(require_staff)
@@ -668,14 +635,6 @@ def assign_project_users(
     }
 
 
-<<<<<<< HEAD
-@app.post("/projects/{project_id}/tasks/import")
-def import_project_tasks(
-    project_id: int,
-    req: TasksImportRequest,
-    user: dict[str, Any] = Depends(require_permission("manage_projects")),
-) -> dict[str, Any]:
-=======
 @app.delete("/projects/{project_id}/assignments/{user_id}")
 def delete_project_assignment(
     project_id: int,
@@ -781,7 +740,6 @@ def import_project_tasks(
     req: TasksImportRequest,
     user: dict[str, Any] = Depends(require_permission("manage_projects")),
 ) -> dict[str, Any]:
->>>>>>> Integrating-Annotator-Dashboard
     proj = repo.get_project(project_id)
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -797,8 +755,6 @@ def import_project_tasks(
             payload["response_a"] = item.response_a
         if item.response_b is not None and "response_b" not in payload:
             payload["response_b"] = item.response_b
-<<<<<<< HEAD
-=======
         if item.audio_url is not None and "audio_url" not in payload:
             payload["audio_url"] = item.audio_url
         if item.pre_transcript is not None and "pre_transcript" not in payload:
@@ -807,7 +763,6 @@ def import_project_tasks(
             payload["image_url"] = item.image_url
         if item.video_url is not None and "video_url" not in payload:
             payload["video_url"] = item.video_url
->>>>>>> Integrating-Annotator-Dashboard
 
         normalized.append(
             {
@@ -830,8 +785,6 @@ def import_project_tasks(
         details={"project_id": project_id, "imported_count": inserted},
     )
     return {"status": "imported", "project_id": project_id, "imported_count": inserted}
-<<<<<<< HEAD
-=======
 
 
 @app.delete("/projects/{project_id}/tasks/{task_id}")
@@ -852,7 +805,6 @@ def delete_project_task(
         details={"project_id": project_id, "task_id": task_id},
     )
     return res
->>>>>>> Integrating-Annotator-Dashboard
 
 
 @app.get("/qa/adjudication")
@@ -947,8 +899,6 @@ def update_annotator_compliance(
         details={"username": updated["username"]},
     )
     return {"status": "updated", "annotator": updated}
-<<<<<<< HEAD
-=======
 
 
 @app.delete("/annotators/{username}")
@@ -970,7 +920,6 @@ def delete_annotator(
         details={"username": res["username"]},
     )
     return res
->>>>>>> Integrating-Annotator-Dashboard
 
 
 @app.get("/payouts/unpaid")
@@ -1253,9 +1202,6 @@ def admin_ui(request: Request):
             headers={"WWW-Authenticate": 'Basic realm="IndicOps Admin"'},
         )
 
-<<<<<<< HEAD
-    return FileResponse(Path(__file__).resolve().parent / "static" / "admin_ui.html")
-=======
     return FileResponse(Path(__file__).resolve().parent / "static" / "admin_ui.html")
 
 @app.put("/projects/{project_id}")
@@ -1285,4 +1231,3 @@ def update_project(
         details={"project_id": proj["id"], "name": proj["name"]},
     )
     return {"status": "updated", "project": proj}
->>>>>>> Integrating-Annotator-Dashboard
