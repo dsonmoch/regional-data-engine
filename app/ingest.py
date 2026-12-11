@@ -1,9 +1,11 @@
-# app/ingest.py
+from __future__ import annotations
+
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
 from typing import Any
+
 from app.db import get_conn
 
 PHONE_RE = re.compile(r"(?:\+91[\-\s]?)?[6-9]\d{9}\b")
@@ -29,6 +31,16 @@ def has_unredacted_pii(text: str) -> bool:
     )
 
 
+def _redact_value(val: Any) -> Any:
+    if isinstance(val, str):
+        return redact_pii(val)
+    if isinstance(val, dict):
+        return {k: _redact_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_redact_value(item) for item in val]
+    return val
+
+
 def compute_content_hash(payload: dict[str, Any]) -> str:
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -39,66 +51,99 @@ def ingest_batch(
     records: list[dict[str, Any]],
     task_type: str = "classification",
     overlap_ratio: float = 0.15,
+    db_path: str | None = None,
 ) -> dict[str, int]:
     """
-    Idempotently ingests records into SQLite.
-    - Deduplicates by (project_id, external_id) and (project_id, content_hash).
-    - Assigns required_annotations=2 on `overlap_ratio` of non-golden tasks for IAA.
+    Idempotently ingests records into SQLite `tasks` table.
+    - Deduplicates against existing project tasks by `external_ref` or canonical payload hash.
+    - Sets `required_overlap = 2` on `overlap_ratio` of non-golden tasks for IAA.
     """
     now = datetime.now(timezone.utc).isoformat()
     inserted = 0
     skipped_duplicates = 0
 
-    with get_conn() as conn:
-        for idx, rec in enumerate(records):
-            ext_id = str(rec.get("external_id") or rec.get("id") or f"row_{idx}")
-            is_golden = 1 if rec.get("is_golden") else 0
-            golden_label = rec.get("golden_label")
+    with get_conn(db_path) as conn:
+        proj_row = conn.execute(
+            "SELECT overlap_count FROM projects WHERE id = ?", (int(project_id),)
+        ).fetchone()
+        base_overlap = int(proj_row["overlap_count"]) if proj_row else 1
 
-            # Redact PII across all string fields in payload
-            clean_payload = {
-                k: redact_pii(v) if isinstance(v, str) else v
-                for k, v in rec.items()
-                if k not in {"is_golden", "golden_label"}
-            }
-            primary_text = (
-                clean_payload.get("text")
-                or clean_payload.get("prompt")
-                or clean_payload.get("transcript")
-                or json.dumps(clean_payload, ensure_ascii=False)
+        existing_refs = {
+            str(r["external_ref"]).strip()
+            for r in conn.execute(
+                "SELECT external_ref FROM tasks WHERE project_id = ? AND external_ref != ''",
+                (int(project_id),),
+            ).fetchall()
+        }
+        existing_hashes = {
+            compute_content_hash(json.loads(r["payload_json"] or "{}"))
+            for r in conn.execute(
+                "SELECT payload_json FROM tasks WHERE project_id = ?",
+                (int(project_id),),
+            ).fetchall()
+        }
+
+        for idx, rec in enumerate(records):
+            ext_ref = str(
+                rec.get("external_ref") or rec.get("external_id") or rec.get("id") or f"row_{idx}"
+            ).strip()
+            is_golden = 1 if rec.get("is_golden") else 0
+            expected_label = rec.get("expected_label") or rec.get("golden_label")
+
+            raw_payload = (
+                dict(rec["payload"])
+                if isinstance(rec.get("payload"), dict)
+                else {
+                    k: v
+                    for k, v in rec.items()
+                    if k
+                    not in {
+                        "external_ref",
+                        "external_id",
+                        "id",
+                        "is_golden",
+                        "expected_label",
+                        "golden_label",
+                        "required_overlap",
+                    }
+                }
             )
+            if "task_type" not in raw_payload and task_type:
+                raw_payload["task_type"] = task_type
+
+            clean_payload = _redact_value(raw_payload)
             c_hash = compute_content_hash(clean_payload)
 
-            # 15% of non-golden rows get double-annotated for Inter-Annotator Agreement
+            if (ext_ref and ext_ref in existing_refs) or (c_hash in existing_hashes):
+                skipped_duplicates += 1
+                continue
+
             needs_overlap = (not is_golden) and (
                 int(c_hash[:4], 16) % 100 < int(overlap_ratio * 100)
             )
-            req_annotations = 2 if needs_overlap else 1
+            req_overlap = max(base_overlap, 2 if needs_overlap else 1)
 
-            cur = conn.execute(
+            conn.execute(
                 """
-                INSERT OR IGNORE INTO tasks (
-                    project_id, external_id, content_hash, task_type,
-                    payload_json, redacted_text, is_golden, golden_label,
-                    required_annotations, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO tasks (
+                    project_id, external_ref, payload_json, is_golden,
+                    expected_label, required_overlap, status, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 'open', ?)
                 """,
                 (
-                    project_id,
-                    ext_id,
-                    c_hash,
-                    task_type,
+                    int(project_id),
+                    ext_ref,
                     json.dumps(clean_payload, ensure_ascii=False),
-                    primary_text,
                     is_golden,
-                    golden_label,
-                    req_annotations,
+                    str(expected_label).strip() if expected_label is not None else None,
+                    req_overlap,
                     now,
                 ),
             )
-            if cur.rowcount == 1:
-                inserted += 1
-            else:
-                skipped_duplicates += 1
+            if ext_ref:
+                existing_refs.add(ext_ref)
+            existing_hashes.add(c_hash)
+            inserted += 1
 
     return {"inserted": inserted, "skipped_duplicates": skipped_duplicates}

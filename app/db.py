@@ -25,6 +25,7 @@ def get_conn(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(str(resolved), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     conn.execute("PRAGMA busy_timeout=10000;")
     try:

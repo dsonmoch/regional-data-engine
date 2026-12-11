@@ -97,7 +97,9 @@ class Repository:
             return self._sync_locks[source_id]
 
     @staticmethod
-    def _serialize_user(row: Any, include_hash: bool = False) -> dict[str, Any]:
+    def _serialize_user(
+        row: Any, include_hash: bool = False, include_sensitive_kyc: bool = False
+    ) -> dict[str, Any]:
         data = dict(row)
         data["permissions"] = json.loads(data.pop("permissions_json", "{}") or "{}")
         data["must_change_password"] = bool(data.get("must_change_password", 0))
@@ -107,6 +109,10 @@ class Repository:
         data["active"] = bool(data.get("active", 1))
         if not include_hash:
             data.pop("password_hash", None)
+        if not include_sensitive_kyc:
+            data.pop("bank_account_number", None)
+            data.pop("kyc_pan_or_id", None)
+            data.pop("kyc_address", None)
         return data
 
     # -------------------- Audit Logging --------------------
@@ -210,20 +216,38 @@ class Repository:
         return user
 
     def get_user_by_username(
-        self, username: str, include_hash: bool = False
+        self,
+        username: str,
+        include_hash: bool = False,
+        include_sensitive_kyc: bool = False,
     ) -> dict[str, Any] | None:
         with self._conn() as conn:
             row = conn.execute(
                 "SELECT * FROM users WHERE username = ?", (username.strip().lower(),)
             ).fetchone()
-            return self._serialize_user(row, include_hash=include_hash) if row else None
+            return (
+                self._serialize_user(
+                    row, include_hash=include_hash, include_sensitive_kyc=include_sensitive_kyc
+                )
+                if row
+                else None
+            )
 
     def get_user_by_id(
-        self, user_id: int, include_hash: bool = False
+        self,
+        user_id: int,
+        include_hash: bool = False,
+        include_sensitive_kyc: bool = False,
     ) -> dict[str, Any] | None:
         with self._conn() as conn:
             row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-            return self._serialize_user(row, include_hash=include_hash) if row else None
+            return (
+                self._serialize_user(
+                    row, include_hash=include_hash, include_sensitive_kyc=include_sensitive_kyc
+                )
+                if row
+                else None
+            )
 
     def list_users(self, role: str | None = None) -> list[dict[str, Any]]:
         with self._conn() as conn:
@@ -446,6 +470,54 @@ class Repository:
         assert proj is not None
         return proj
 
+    def update_project(
+        self,
+        project_id: int,
+        *,
+        name: str,
+        client_name: str,
+        task_type: str = "classification",
+        guidelines_md: str = "",
+        labels: list[str] | None = None,
+        rate_per_task_inr: float = 4.5,
+        min_golden_accuracy_pct: float = 85.0,
+        overlap_count: int = 2,
+    ) -> dict[str, Any]:
+        existing = self.get_project(project_id)
+        if not existing:
+            raise ValueError(f"Project #{project_id} not found")
+
+        clean_labels = [str(x).strip() for x in (labels or []) if str(x).strip()]
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE projects
+                SET name = ?,
+                    client_name = ?,
+                    task_type = ?,
+                    guidelines_md = ?,
+                    labels_json = ?,
+                    rate_per_task_inr = ?,
+                    min_golden_accuracy_pct = ?,
+                    overlap_count = ?
+                WHERE id = ?
+                """,
+                (
+                    name.strip(),
+                    client_name.strip(),
+                    task_type.strip(),
+                    guidelines_md.strip(),
+                    json.dumps(clean_labels, ensure_ascii=False),
+                    float(rate_per_task_inr),
+                    float(min_golden_accuracy_pct),
+                    max(1, int(overlap_count)),
+                    int(project_id),
+                ),
+            )
+        updated = self.get_project(project_id)
+        assert updated is not None
+        return updated
+
     def get_project(self, project_id: int) -> dict[str, Any] | None:
         with self._conn() as conn:
             row = conn.execute(
@@ -614,7 +686,9 @@ class Repository:
             return [
                 {
                     **dict(r),
-                    "file_format": r["file_format"] if "file_format" in r.keys() and r["file_format"] else "auto",
+                    "file_format": r["file_format"]
+                    if "file_format" in r.keys() and r["file_format"]
+                    else "auto",
                     "auto_sync_enabled": bool(r["auto_sync_enabled"]),
                 }
                 for r in rows
@@ -922,7 +996,13 @@ class Repository:
                     payload = {
                         k: v
                         for k, v in item.items()
-                        if k not in ("external_ref", "is_golden", "expected_label", "required_overlap")
+                        if k
+                        not in (
+                            "external_ref",
+                            "is_golden",
+                            "expected_label",
+                            "required_overlap",
+                        )
                     }
                 is_golden = int(bool(item.get("is_golden", False)))
                 expected_label = item.get("expected_label")
@@ -1141,17 +1221,26 @@ class Repository:
             out: list[dict[str, Any]] = []
             for t in tasks:
                 item = dict(t)
-                item["payload"] = json.loads(item.pop("payload_json", "{}") or "{}")
+                payload = json.loads(item.pop("payload_json", "{}") or "{}")
+                if isinstance(payload, dict):
+                    for k, v in payload.items():
+                        if k not in item:
+                            item[k] = v
+                item["payload"] = payload
                 subs = conn.execute(
                     """
-                    SELECT a.user_id, u.username, u.full_name, a.human_label, a.notes
+                    SELECT a.id, a.user_id, u.username, u.full_name,
+                           a.human_label, a.human_label AS label, a.notes
                     FROM annotations a
                     JOIN users u ON u.id = a.user_id
                     WHERE a.task_id = ?
+                    ORDER BY a.id ASC
                     """,
                     (t["id"],),
                 ).fetchall()
-                item["submissions"] = [dict(s) for s in subs]
+                sub_list = [dict(s) for s in subs]
+                item["submissions"] = sub_list
+                item["annotations"] = sub_list
                 out.append(item)
             return out
 
@@ -1539,90 +1628,6 @@ class Repository:
                 out.append(item)
             return out
 
-    def update_project(
-        self,
-        project_id: int,
-        *,
-        name: str,
-        client_name: str,
-        task_type: str = "classification",
-        guidelines_md: str = "",
-        labels: list[str] | None = None,
-        rate_per_task_inr: float = 4.5,
-        min_golden_accuracy_pct: float = 85.0,
-        overlap_count: int = 2,
-    ) -> dict[str, Any]:
-        existing = self.get_project(project_id)
-        if not existing:
-            raise ValueError(f"Project #{project_id} not found")
-
-        clean_labels = [str(x).strip() for x in (labels or []) if str(x).strip()]
-        with self._conn() as conn:
-            conn.execute(
-                """
-                UPDATE projects
-                SET name = ?,
-                    client_name = ?,
-                    task_type = ?,
-                    guidelines_md = ?,
-                    labels_json = ?,
-                    rate_per_task_inr = ?,
-                    min_golden_accuracy_pct = ?,
-                    overlap_count = ?
-                WHERE id = ?
-                """,
-                (
-                    name.strip(),
-                    client_name.strip(),
-                    task_type.strip(),
-                    guidelines_md.strip(),
-                    json.dumps(clean_labels, ensure_ascii=False),
-                    float(rate_per_task_inr),
-                    float(min_golden_accuracy_pct),
-                    max(1, int(overlap_count)),
-                    int(project_id),
-                ),
-            )
-        updated = self.get_project(project_id)
-        assert updated is not None
-        return updated
-
-    def list_disputed_tasks(self, project_id: int) -> list[dict[str, Any]]:
-        with self._conn() as conn:
-            tasks = conn.execute(
-                """
-                SELECT * FROM tasks
-                WHERE project_id = ? AND status = 'disputed'
-                ORDER BY id ASC
-                """,
-                (project_id,),
-            ).fetchall()
-            out: list[dict[str, Any]] = []
-            for t in tasks:
-                item = dict(t)
-                payload = json.loads(item.pop("payload_json", "{}") or "{}")
-                if isinstance(payload, dict):
-                    for k, v in payload.items():
-                        if k not in item:
-                            item[k] = v
-                item["payload"] = payload
-                subs = conn.execute(
-                    """
-                    SELECT a.id, a.user_id, u.username, u.full_name,
-                           a.human_label, a.human_label AS label, a.notes
-                    FROM annotations a
-                    JOIN users u ON u.id = a.user_id
-                    WHERE a.task_id = ?
-                    ORDER BY a.id ASC
-                    """,
-                    (t["id"],),
-                ).fetchall()
-                sub_list = [dict(s) for s in subs]
-                item["submissions"] = sub_list
-                item["annotations"] = sub_list
-                out.append(item)
-            return out
-
     # -------------------- Annotator Self-Signup & Qualification Test --------------------
     def register_applicant(
         self,
@@ -1680,11 +1685,23 @@ class Repository:
         self,
         *,
         include_answers: bool = False,
+        target_track: str | None = None,
     ) -> list[dict[str, Any]]:
+        clean_track = (target_track or "all").strip().lower()
         with self._conn() as conn:
-            rows = conn.execute(
-                "SELECT * FROM qualification_test_questions WHERE active = 1 ORDER BY id ASC"
-            ).fetchall()
+            if clean_track and clean_track != "all":
+                rows = conn.execute(
+                    """
+                    SELECT * FROM qualification_test_questions
+                    WHERE active = 1 AND (task_type = ? OR task_type = 'classification')
+                    ORDER BY id ASC
+                    """,
+                    (clean_track,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM qualification_test_questions WHERE active = 1 ORDER BY id ASC"
+                ).fetchall()
 
             out: list[dict[str, Any]] = []
             for r in rows:
@@ -1810,106 +1827,6 @@ class Repository:
         if not include_hash:
             data.pop("password_hash", None)
         return data
-
-    def list_test_questions(
-        self,
-        *,
-        include_answers: bool = False,
-        target_track: str | None = None,
-    ) -> list[dict[str, Any]]:
-        clean_track = (target_track or "all").strip().lower()
-        with self._conn() as conn:
-            if clean_track and clean_track != "all":
-                rows = conn.execute(
-                    """
-                    SELECT * FROM qualification_test_questions
-                    WHERE active = 1 AND (task_type = ? OR task_type = 'classification')
-                    ORDER BY id ASC
-                    """,
-                    (clean_track,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM qualification_test_questions WHERE active = 1 ORDER BY id ASC"
-                ).fetchall()
-
-            out: list[dict[str, Any]] = []
-            for r in rows:
-                d = dict(r)
-                d["options"] = json.loads(d.pop("options_json", "[]") or "[]")
-                d["context"] = json.loads(d.pop("context_json", "{}") or "{}")
-                d["requires_justification"] = bool(d.get("requires_justification", 0))
-                d["min_justification_chars"] = int(d.get("min_justification_chars") or 0)
-                d["active"] = bool(d.get("active", 1))
-                if not include_answers:
-                    d.pop("correct_option", None)
-                    d.pop("scoring_rubric_notes", None)
-                out.append(d)
-            return out
-
-    def submit_qualification_test(
-        self,
-        *,
-        application_id: int,
-        answers: list[dict[str, Any]],
-        pass_threshold_pct: float = 70.0,
-    ) -> dict[str, Any]:
-        questions = self.list_test_questions(include_answers=True)
-        if not questions:
-            raise ValueError("No qualification test questions configured")
-
-        answer_map: dict[int, str] = {}
-        for ans in answers or []:
-            qid = ans.get("question_id")
-            if qid is not None:
-                answer_map[int(qid)] = str(ans.get("selected_option") or "").strip()
-
-        correct_count = 0
-        detailed_answers: list[dict[str, Any]] = []
-        for q in questions:
-            qid = int(q["id"])
-            picked = answer_map.get(qid, "")
-            expected = str(q["correct_option"]).strip()
-            is_right = picked == expected
-            if is_right:
-                correct_count += 1
-            detailed_answers.append(
-                {
-                    "question_id": qid,
-                    "prompt_text": q["prompt_text"],
-                    "selected_option": picked,
-                    "correct_option": expected,
-                    "is_correct": is_right,
-                }
-            )
-
-        score_pct = round((correct_count / len(questions)) * 100.0, 1)
-        passed = score_pct >= float(pass_threshold_pct)
-        now_iso = _utc_now_iso()
-
-        with self._conn() as conn:
-            conn.execute(
-                """
-                UPDATE annotator_applications
-                SET status = 'awaiting_review',
-                    test_score_pct = ?,
-                    test_passed = ?,
-                    test_answers_json = ?,
-                    submitted_test_at = ?
-                WHERE id = ?
-                """,
-                (
-                    score_pct,
-                    int(passed),
-                    json.dumps(detailed_answers, ensure_ascii=False),
-                    now_iso,
-                    int(application_id),
-                ),
-            )
-
-        updated = self.get_application(application_id)
-        assert updated is not None
-        return updated
 
     def list_applications(self, status: str | None = None) -> list[dict[str, Any]]:
         with self._conn() as conn:

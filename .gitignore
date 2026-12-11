@@ -24,6 +24,7 @@ parts/
 sdist/
 var/
 wheels/
+frontend/dist/
 share/python-wheels/
 *.egg-info/
 .installed.cfg
@@ -121,7 +122,8 @@ ipython_config.py
 # pdm.toml
 .pdm-python
 .pdm-build/
-
+.venv/
+node_modules/
 # pixi
 #   Similar to Pipfile.lock, it is generally recommended to include pixi.lock in version control.
 # pixi.lock
@@ -146,7 +148,7 @@ celerybeat.pid
 mnesia/
 rabbitmq/
 rabbitmq-data/
-
+data/
 # ActiveMQ
 activemq-data/
 

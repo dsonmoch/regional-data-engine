@@ -17,6 +17,7 @@ from app.ingest import compute_content_hash, redact_pii
 SUPPORTED_EXTENSIONS = (".jsonl", ".json", ".csv", ".txt")
 AUDIO_EXTENSIONS = (".wav", ".mp3", ".m4a", ".ogg", ".flac")
 ALLOWED_FORMATS = ("auto", "jsonl", "json", "csv", "txt", "audio_files")
+MAX_REMOTE_BYTES = int(os.getenv("MAX_REMOTE_SOURCE_BYTES", str(25 * 1024 * 1024)))
 SKIP_PAYLOAD_KEYS = {
     "external_ref",
     "external_id",
@@ -47,7 +48,8 @@ def _parse_s3_uri(uri: str) -> tuple[str, str]:
     if trimmed.startswith("s3://"):
         without_scheme = trimmed[5:]
         bucket, _, prefix = without_scheme.partition("/")
-        return bucket.strip(), prefix.lstrip("/")
+        if bucket.strip():
+            return bucket.strip(), prefix.lstrip("/")
     raise ValueError("S3 URI must use the format s3://bucket-name/prefix/")
 
 
@@ -154,6 +156,9 @@ def parse_records_from_text(
     else:
         raise ValueError(f"Unsupported file format '{fmt}' for '{filename}'")
 
+    if not isinstance(raw_records, list):
+        raise ValueError(f"Parsed records for '{filename}' must be a list")
+
     seen_hashes: set[str] = set()
     skipped_duplicates = 0
     items: list[dict[str, Any]] = []
@@ -188,7 +193,9 @@ def parse_records_from_text(
             seen_hashes.add(c_hash)
 
         req_overlap_raw = rec.get("required_overlap")
-        req_overlap = int(req_overlap_raw) if req_overlap_raw not in (None, "") else default_overlap
+        req_overlap = (
+            int(req_overlap_raw) if req_overlap_raw not in (None, "") else default_overlap
+        )
 
         items.append(
             {
@@ -243,7 +250,12 @@ def fetch_source_files(
                     content = _build_audio_manifest_json(key_path.stem, f"s3://{bucket}/{key}")
                 else:
                     resp = client.get_object(Bucket=bucket, Key=key)
-                    content = resp["Body"].read().decode("utf-8-sig")
+                    raw_bytes = resp["Body"].read()
+                    if len(raw_bytes) > MAX_REMOTE_BYTES:
+                        raise ValueError(
+                            f"S3 object '{key}' exceeds max allowed size ({MAX_REMOTE_BYTES} bytes)"
+                        )
+                    content = raw_bytes.decode("utf-8-sig")
                 discovered.append(
                     {
                         "object_key": key,
@@ -255,6 +267,10 @@ def fetch_source_files(
         return discovered
 
     if clean_provider in ("google_drive", "url"):
+        parsed_uri = urlparse(uri)
+        if parsed_uri.scheme not in ("http", "https"):
+            raise ValueError("Source URL must use http or https")
+
         target_url = _normalize_google_drive_url(uri) if clean_provider == "google_drive" else uri
         if clean_provider == "google_drive" and "/folders/" in uri:
             raise ValueError(
@@ -278,11 +294,27 @@ def fetch_source_files(
             ]
 
         with httpx.Client(timeout=30.0, follow_redirects=True) as http:
-            resp = http.get(target_url)
-            resp.raise_for_status()
-            content = resp.text
+            with http.stream("GET", target_url) as resp:
+                resp.raise_for_status()
+                chunks: list[bytes] = []
+                total_read = 0
+                for chunk in resp.iter_bytes():
+                    total_read += len(chunk)
+                    if total_read > MAX_REMOTE_BYTES:
+                        raise ValueError(
+                            f"Remote source exceeds max allowed size ({MAX_REMOTE_BYTES} bytes)"
+                        )
+                    chunks.append(chunk)
+                content = b"".join(chunks).decode("utf-8-sig")
+                headers = resp.headers
 
-        cd = resp.headers.get("content-disposition", "")
+        stripped_head = content.lstrip().lower()
+        if stripped_head.startswith("<!doctype html") or stripped_head.startswith("<html"):
+            raise ValueError(
+                "Remote URL returned an HTML page instead of a dataset file (check sharing/auth permissions)."
+            )
+
+        cd = headers.get("content-disposition", "")
         fname_match = re.search(r'filename="?([^";]+)"?', cd)
         default_ext = ".jsonl" if fmt == "auto" else f".{fmt}"
         filename = (
@@ -295,8 +327,8 @@ def fetch_source_files(
             )
         )
         version_tag = (
-            resp.headers.get("etag")
-            or resp.headers.get("last-modified")
+            headers.get("etag")
+            or headers.get("last-modified")
             or hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
         )
         return [
@@ -322,6 +354,8 @@ def fetch_source_files(
             if entry.suffix.lower() in AUDIO_EXTENSIONS:
                 content = _build_audio_manifest_json(entry.stem, str(entry.resolve()))
             else:
+                if stat.st_size > MAX_REMOTE_BYTES:
+                    continue
                 content = entry.read_text(encoding="utf-8-sig")
             discovered_local.append(
                 {
