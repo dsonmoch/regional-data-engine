@@ -39,7 +39,7 @@ export function clearAuthSession() {
   sessionStorage.removeItem(STORAGE_KEYS.user);
 }
 
-export async function apiRequest(path, { method = 'GET', body, params } = {}) {
+export async function apiRequest(path, { method = 'GET', body, params, headers: customHeaders = {} } = {}) {
   const { baseUrl, token } = getApiConfig();
   const url = new URL(`${baseUrl}${path}`);
   if (params) {
@@ -50,10 +50,11 @@ export async function apiRequest(path, { method = 'GET', body, params } = {}) {
     });
   }
 
-  const headers = { 'Content-Type': 'application/json' };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
+  const headers = {
+    ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...customHeaders,
+  };
 
   const res = await fetch(url.toString(), {
     method,

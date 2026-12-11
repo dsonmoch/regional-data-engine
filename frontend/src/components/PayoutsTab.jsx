@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Download, Lock, Search, X } from 'lucide-react';
 import { apiRequest } from '../api/client';
 
@@ -12,20 +12,104 @@ function escapeCsvField(value) {
 
 export default function PayoutsTab({
     canSettle = true,
-    projectId,
-    unpaidPayouts,
-    payoutBatches,
+    projects = [],
     onRefreshPayouts,
     notify,
 }) {
+    const [allUnpaidRows, setAllUnpaidRows] = useState([]);
+    const [allBatches, setAllBatches] = useState([]);
+    const [loadingAll, setLoadingAll] = useState(false);
     const [batchSearch, setBatchSearch] = useState('');
     const [submittingSettle, setSubmittingSettle] = useState(false);
 
-    // Modal state for settling directly from a row in Unpaid Balances
+    // Modal state for settling an annotator's total unpaid balance across projects
     const [settleTarget, setSettleTarget] = useState(null);
     const [amountInput, setAmountInput] = useState('');
     const [tdsRatePct, setTdsRatePct] = useState(0);
     const [paymentRef, setPaymentRef] = useState('');
+
+    const loadAllPayouts = useCallback(async () => {
+        if (!projects.length) {
+            setAllUnpaidRows([]);
+            setAllBatches([]);
+            return;
+        }
+        setLoadingAll(true);
+        try {
+            const results = await Promise.all(
+                projects.map(async (proj) => {
+                    const [unpaidRes, batchRes] = await Promise.all([
+                        apiRequest('/payouts/unpaid', { params: { project_id: Number(proj.id) } }).catch(
+                            () => ({ unpaid_payouts: [] })
+                        ),
+                        apiRequest('/payouts/batches', { params: { project_id: Number(proj.id) } }).catch(
+                            () => ({ batches: [] })
+                        ),
+                    ]);
+                    return {
+                        project: proj,
+                        unpaid: unpaidRes.unpaid_payouts || [],
+                        batches: batchRes.batches || [],
+                    };
+                })
+            );
+
+            // Aggregate unpaid balances per annotator across all projects
+            const byUser = new Map();
+            const mergedBatches = [];
+
+            for (const item of results) {
+                const projId = Number(item.project.id);
+                const projName = item.project.name || `Project #${projId}`;
+
+                for (const u of item.unpaid) {
+                    const uid = Number(u.user_id);
+                    const rowAmt = Number(u.unpaid_inr || 0);
+                    const rowTasks = Number(u.unpaid_tasks || 0);
+                    const existing = byUser.get(uid);
+
+                    if (!existing) {
+                        byUser.set(uid, {
+                            user_id: uid,
+                            username: u.username,
+                            full_name: u.full_name,
+                            upi_id: u.upi_id,
+                            unpaid_inr: rowAmt,
+                            unpaid_tasks: rowTasks,
+                            items: [{ project_id: projId, project_name: projName, unpaid_inr: rowAmt }],
+                        });
+                    } else {
+                        existing.unpaid_inr = Number((existing.unpaid_inr + rowAmt).toFixed(2));
+                        existing.unpaid_tasks += rowTasks;
+                        if (!existing.upi_id && u.upi_id) existing.upi_id = u.upi_id;
+                        existing.items.push({
+                            project_id: projId,
+                            project_name: projName,
+                            unpaid_inr: rowAmt,
+                        });
+                    }
+                }
+
+                for (const b of item.batches) {
+                    mergedBatches.push({
+                        ...b,
+                        project_id: b.project_id ?? projId,
+                        project_name: b.project_name || projName,
+                    });
+                }
+            }
+
+            mergedBatches.sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
+            setAllUnpaidRows(Array.from(byUser.values()));
+            setAllBatches(mergedBatches);
+        } finally {
+            setLoadingAll(false);
+        }
+    }, [projects]);
+
+    useEffect(() => {
+        loadAllPayouts();
+    }, [loadAllPayouts]);
 
     const openSettleModal = (row) => {
         if (!canSettle) {
@@ -50,9 +134,7 @@ export default function PayoutsTab({
     useEffect(() => {
         if (!settleTarget) return;
         const onKeyDown = (e) => {
-            if (e.key === 'Escape') {
-                closeSettleModal();
-            }
+            if (e.key === 'Escape') closeSettleModal();
         };
         window.addEventListener('keydown', onKeyDown);
         return () => window.removeEventListener('keydown', onKeyDown);
@@ -79,14 +161,20 @@ export default function PayoutsTab({
         [parsedGross, tdsAmount]
     );
 
+    const totalAllUnpaidInr = useMemo(
+        () => allUnpaidRows.reduce((sum, r) => sum + Number(r.unpaid_inr || 0), 0),
+        [allUnpaidRows]
+    );
+
     const filteredBatches = useMemo(() => {
         const q = batchSearch.trim().toLowerCase();
-        if (!q) return payoutBatches;
-        return payoutBatches.filter((b) =>
+        if (!q) return allBatches;
+        return allBatches.filter((b) =>
             [
                 b.id,
                 b.full_name,
                 b.username,
+                b.project_name,
                 b.upi_id_snapshot,
                 b.payment_ref,
                 b.user_id,
@@ -94,7 +182,7 @@ export default function PayoutsTab({
                 .filter((field) => field !== undefined && field !== null)
                 .some((field) => String(field).toLowerCase().includes(q))
         );
-    }, [payoutBatches, batchSearch]);
+    }, [allBatches, batchSearch]);
 
     const handleConfirmSettle = async (e) => {
         e.preventDefault();
@@ -114,38 +202,60 @@ export default function PayoutsTab({
 
         setSubmittingSettle(true);
         try {
-            const payload = {
-                project_id: Number(settleTarget.project_id ?? projectId),
-                user_id: Number(settleTarget.user_id),
-                payment_ref: paymentRef.trim(),
-                tds_rate_pct: parsedTdsPct,
-                amount_inr: parsedGross,
-            };
+            const projectItems = (settleTarget.items || []).filter(
+                (it) => Number(it.unpaid_inr || 0) > 0
+            );
+            const originalTotal = projectItems.reduce(
+                (s, it) => s + Number(it.unpaid_inr || 0),
+                0
+            );
+            const scale = originalTotal > 0 ? parsedGross / originalTotal : 1;
 
-            const res = await apiRequest('/payouts/settle', {
-                method: 'POST',
-                body: payload,
-            });
+            for (let i = 0; i < projectItems.length; i++) {
+                const it = projectItems[i];
+                const itemGross =
+                    i === projectItems.length - 1
+                        ? Number(
+                            (
+                                parsedGross -
+                                projectItems
+                                    .slice(0, -1)
+                                    .reduce(
+                                        (acc, prev) =>
+                                            acc +
+                                            Number(((Number(prev.unpaid_inr || 0) * scale)).toFixed(2)),
+                                        0
+                                    )
+                            ).toFixed(2)
+                        )
+                        : Number((Number(it.unpaid_inr || 0) * scale).toFixed(2));
 
-            if (res.status === 'settled') {
-                notify(
-                    'success',
-                    `Batch #${res.batch_id} settled for @${settleTarget.username} — Gross ₹${Number(
-                        res.gross_inr ?? parsedGross
-                    ).toFixed(2)}, TDS ₹${Number(res.tds_inr ?? tdsAmount).toFixed(2)}, Net ₹${Number(
-                        res.net_inr ?? netPayable
-                    ).toFixed(2)}.`
-                );
-            } else {
-                notify('error', `Settlement returned: ${res.status}`);
+                await apiRequest('/payouts/settle', {
+                    method: 'POST',
+                    body: {
+                        project_id: Number(it.project_id),
+                        user_id: Number(settleTarget.user_id),
+                        payment_ref:
+                            projectItems.length > 1
+                                ? `${paymentRef.trim()}-${it.project_id}`
+                                : paymentRef.trim(),
+                        tds_rate_pct: parsedTdsPct,
+                        amount_inr: itemGross,
+                    },
+                });
             }
+
+            notify(
+                'success',
+                `Settled @${settleTarget.username} across ${projectItems.length} project(s) — Gross ₹${parsedGross.toFixed(2)}, TDS ₹${tdsAmount.toFixed(2)}, Net ₹${netPayable.toFixed(2)}.`
+            );
 
             setSubmittingSettle(false);
             setSettleTarget(null);
             setAmountInput('');
             setTdsRatePct(0);
             setPaymentRef('');
-            await onRefreshPayouts();
+            await Promise.all([loadAllPayouts(), onRefreshPayouts?.()]);
         } catch (err) {
             setSubmittingSettle(false);
             notify('error', err.message);
@@ -160,7 +270,7 @@ export default function PayoutsTab({
 
         const headers = [
             'batch_id',
-            'project_id',
+            'project_name',
             'user_id',
             'username',
             'full_name',
@@ -176,7 +286,7 @@ export default function PayoutsTab({
         const rows = filteredBatches.map((b) =>
             [
                 b.id,
-                b.project_id ?? projectId,
+                b.project_name || '',
                 b.user_id,
                 b.username || '',
                 b.full_name || '',
@@ -197,7 +307,7 @@ export default function PayoutsTab({
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
-        link.setAttribute('download', `payout_batches_project_${projectId}.csv`);
+        link.setAttribute('download', 'payout_batches_all_projects.csv');
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
@@ -223,11 +333,10 @@ export default function PayoutsTab({
                         <div className="flex items-start justify-between gap-3">
                             <div>
                                 <h3 className="text-base font-semibold text-white">
-                                    Settle Payout · {settleTarget.full_name || settleTarget.username}
+                                    Settle All Balances · {settleTarget.full_name || settleTarget.username}
                                 </h3>
                                 <p className="text-[11px] font-mono text-[#8e92a4] mt-0.5">
-                                    @{settleTarget.username} · ID #{settleTarget.user_id} ·{' '}
-                                    {settleTarget.upi_id || 'No UPI ID'}
+                                    @{settleTarget.username} · {settleTarget.upi_id || 'No UPI ID'}
                                 </p>
                             </div>
                             <button
@@ -239,10 +348,22 @@ export default function PayoutsTab({
                             </button>
                         </div>
 
+                        <div className="bg-[#101218] border border-white/[0.06] rounded-2xl p-3 space-y-1 text-[11px]">
+                            <div className="text-[#8e92a4] font-medium">Included Projects:</div>
+                            {(settleTarget.items || []).map((it) => (
+                                <div key={it.project_id} className="flex items-center justify-between text-[#d6d9e4]">
+                                    <span className="truncate">{it.project_name}</span>
+                                    <span className="font-mono text-amber-300">
+                                        ₹{Number(it.unpaid_inr || 0).toFixed(2)}
+                                    </span>
+                                </div>
+                            ))}
+                        </div>
+
                         <div className="space-y-3">
                             <div>
                                 <div className="flex items-center justify-between text-[11px] text-[#8e92a4] mb-1">
-                                    <label>Payout Amount (₹)</label>
+                                    <label>Total Payout Amount (₹)</label>
                                     <button
                                         type="button"
                                         onClick={() => setAmountInput(defaultRowAmount.toFixed(2))}
@@ -369,16 +490,24 @@ export default function PayoutsTab({
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-5">
                 <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3">
-                    <div className="flex items-center justify-between gap-2">
-                        <h2 className="text-base font-medium text-white">
-                            Unpaid Balances ({unpaidPayouts.length})
-                        </h2>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h2 className="text-base font-medium text-white">
+                                Total Unpaid Balances ({allUnpaidRows.length})
+                            </h2>
+                            <p className="text-[11px] text-[#8e92a4]">
+                                All projects combined · Total due:{' '}
+                                <strong className="text-amber-300 font-mono">
+                                    ₹{totalAllUnpaidInr.toFixed(2)}
+                                </strong>
+                            </p>
+                        </div>
                         <span className="text-[11px] text-[#8e92a4]">Default TDS: 0%</span>
                     </div>
 
-                    {unpaidPayouts.map((u) => (
+                    {allUnpaidRows.map((u) => (
                         <div
-                            key={`${u.project_id}-${u.user_id}`}
+                            key={u.user_id}
                             className="rounded-2xl bg-[#1e212e] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
                         >
                             <div className="min-w-0 space-y-1">
@@ -387,7 +516,7 @@ export default function PayoutsTab({
                                         {u.full_name} (@{u.username})
                                     </span>
                                     <span className="text-[10px] font-mono text-[#8e92a4]">
-                                        ID #{u.user_id}
+                                        {(u.items || []).map((it) => it.project_name).join(', ')}
                                     </span>
                                 </div>
                                 <div className="text-[11px] text-[#8e92a4] font-mono truncate">
@@ -395,7 +524,7 @@ export default function PayoutsTab({
                                 </div>
                             </div>
                             <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
-                                <span className="font-semibold text-amber-300">
+                                <span className="font-semibold text-amber-300 font-mono">
                                     ₹{Number(u.unpaid_inr || 0).toFixed(2)}
                                 </span>
                                 {canSettle && (
@@ -411,9 +540,9 @@ export default function PayoutsTab({
                         </div>
                     ))}
 
-                    {unpaidPayouts.length === 0 && (
+                    {!loadingAll && allUnpaidRows.length === 0 && (
                         <div className="text-xs text-[#8e92a4] py-4 text-center">
-                            No unpaid balances for Project #{projectId}.
+                            No unpaid balances across any project.
                         </div>
                     )}
                 </div>
@@ -421,7 +550,7 @@ export default function PayoutsTab({
                 <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                         <h2 className="text-base font-medium text-white">
-                            Settled Batches ({filteredBatches.length})
+                            Settled Batches · All Projects ({filteredBatches.length})
                         </h2>
                         <div className="flex items-center gap-2 w-full sm:w-auto">
                             <div className="relative flex items-center flex-1 sm:w-44">
@@ -429,7 +558,7 @@ export default function PayoutsTab({
                                 <input
                                     value={batchSearch}
                                     onChange={(e) => setBatchSearch(e.target.value)}
-                                    placeholder="Search UTR / name..."
+                                    placeholder="Search UTR / project..."
                                     className="w-full bg-[#0e1016] border border-white/[0.08] rounded-full pl-8 pr-3 py-1.5 text-[11px] text-white"
                                 />
                             </div>
@@ -457,7 +586,8 @@ export default function PayoutsTab({
                             >
                                 <div className="min-w-0">
                                     <div className="font-semibold text-white truncate">
-                                        Batch #{b.id} · {b.full_name || b.username || `User #${b.user_id}`}
+                                        {b.full_name || b.username || `User #${b.user_id}`} ·{' '}
+                                        <span className="text-blue-300 font-normal">{b.project_name || ''}</span>
                                     </div>
                                     <div className="text-[11px] text-[#8e92a4] font-mono truncate">
                                         UTR: {b.payment_ref} · TDS {tdsPct}% (₹{tdsVal.toFixed(2)})
@@ -475,9 +605,9 @@ export default function PayoutsTab({
                         );
                     })}
 
-                    {filteredBatches.length === 0 && (
+                    {!loadingAll && filteredBatches.length === 0 && (
                         <div className="text-xs text-[#8e92a4] py-4 text-center">
-                            No matching settled batches for Project #{projectId}.
+                            No matching settled batches across projects.
                         </div>
                     )}
                 </div>

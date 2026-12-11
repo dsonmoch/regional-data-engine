@@ -1,59 +1,122 @@
-import { useState } from 'react';
+import { useMemo } from 'react';
 import {
     Activity,
     ArrowUpRight,
+    CheckCircle2,
     Database,
     FileJson,
     FolderKanban,
+    Layers,
     Sparkles,
+    Users,
     Wallet,
 } from 'lucide-react';
 
 export default function OverviewTab({
     projectId,
+    setProjectId,
+    projects = [],
     serverStatus,
-    stats,
-    adjudicationTasks,
-    adjudicateLabels,
-    setAdjudicateLabels,
-    onAdjudicate,
-    totalSubmitted,
-    totalPaid,
-    totalUnpaid,
-    compliantAnnotatorsCount,
-    unpaidPayoutsCount,
-    annotatorsCount,
+    stats = [],
+    adjudicationTasks = [],
+    totalSubmitted = 0,
+    totalPaid = 0,
+    totalUnpaid = 0,
+    compliantAnnotatorsCount = 0,
+    unpaidPayoutsCount = 0,
+    annotatorsCount = 0,
     setActiveTab,
     onExport,
     onBackup,
 }) {
-    const [timeWindow, setTimeWindow] = useState('30 days');
-
-    const windowMultiplier = timeWindow === '1 week' ? 0.65 : timeWindow === '12 months' ? 1.25 : 1;
-    const primaryWave = [180, 260, 210, 320, 290, 345, 240, 310].map((v) =>
-        Math.min(380, Math.round(v * windowMultiplier))
-    );
-    const secondaryWave = [140, 195, 175, 250, 225, 270, 215, 260].map((v) =>
-        Math.min(350, Math.round(v * windowMultiplier))
+    const activeOverviewProject = useMemo(
+        () => (Array.isArray(projects) ? projects.find((p) => Number(p.id) === Number(projectId)) : null),
+        [projects, projectId]
     );
 
-    const toPath = (pts) =>
-        pts
-            .map((val, idx) => {
-                const x = 48 + idx * 54;
-                const y = 175 - ((val - 100) / 300) * 135;
-                return `${idx === 0 ? 'M' : 'L'} ${x} ${y.toFixed(1)}`;
-            })
-            .join(' ');
+    const portfolioSummary = useMemo(() => {
+        const projectList = Array.isArray(projects) ? projects : [];
+        const totalProjects = projectList.length;
+        const totalQueueTasks = projectList.reduce((sum, p) => sum + Number(p.total_tasks || 0), 0);
+        const totalOpenTasks = projectList.reduce((sum, p) => sum + Number(p.open_tasks || 0), 0);
+        const totalCompletedQueueTasks = Math.max(0, totalQueueTasks - totalOpenTasks);
+        const totalAssignedSlots = projectList.reduce(
+            (sum, p) => sum + Number(p.assigned_workers || 0),
+            0
+        );
+
+        const accuracyRows = (Array.isArray(stats) ? stats : []).filter(
+            (r) => r.golden_accuracy_pct !== null && r.golden_accuracy_pct !== undefined
+        );
+        const avgGoldenAccuracy =
+            accuracyRows.length > 0
+                ? (
+                    accuracyRows.reduce((sum, r) => sum + Number(r.golden_accuracy_pct || 0), 0) /
+                    accuracyRows.length
+                ).toFixed(1)
+                : null;
+
+        const qaPassedCount = (Array.isArray(stats) ? stats : []).filter(
+            (r) => Boolean(r.meets_qa_threshold)
+        ).length;
+
+        return {
+            totalProjects,
+            totalQueueTasks,
+            totalOpenTasks,
+            totalCompletedQueueTasks,
+            totalAssignedSlots,
+            avgGoldenAccuracy,
+            qaPassedCount,
+            completionPct:
+                totalQueueTasks > 0 ? Math.round((totalCompletedQueueTasks / totalQueueTasks) * 100) : 0,
+        };
+    }, [projects, stats]);
 
     return (
         <div className="space-y-5">
+            {/* Overview Project Switcher Bar */}
+            <div className="bg-[#161821] border border-white/[0.06] rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                    <FolderKanban className="w-4 h-4 text-blue-400 shrink-0" />
+                    <div className="min-w-0">
+                        <span className="text-xs font-medium text-white">Overview Project Scope: </span>
+                        <span className="text-xs text-[#8e92a4] truncate">
+                            {activeOverviewProject
+                                ? `${activeOverviewProject.name} (#${activeOverviewProject.id})`
+                                : `Project #${projectId}`}
+                        </span>
+                    </div>
+                </div>
+
+                <div className="flex items-center gap-2 w-full sm:w-auto">
+                    <label htmlFor="overview-project-select" className="text-[11px] text-[#8e92a4] shrink-0">
+                        Switch Project
+                    </label>
+                    <select
+                        id="overview-project-select"
+                        value={projectId ?? ''}
+                        onChange={(e) => setProjectId?.(Number(e.target.value))}
+                        className="flex-1 sm:w-64 bg-[#0e1016] border border-white/[0.1] rounded-xl px-3 py-1.5 text-xs text-white cursor-pointer"
+                    >
+                        {(Array.isArray(projects) ? projects : []).map((proj) => (
+                            <option key={proj.id} value={proj.id} className="bg-[#161821] text-white">
+                                #{proj.id} · {proj.name}
+                            </option>
+                        ))}
+                        {(!projects || projects.length === 0) && (
+                            <option value={projectId ?? ''}>Project #{projectId}</option>
+                        )}
+                    </select>
+                </div>
+            </div>
+
             {/* Top 3-Column Bento Row */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-4 sm:gap-5">
                 {/* Summary Card */}
                 <div className="md:col-span-1 lg:col-span-3 bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 flex flex-col justify-between">
                     <div>
-                        <h2 className="text-base font-medium text-white mb-3.5">Summary</h2>
+                        <h2 className="text-base font-medium text-white mb-3.5">Overall Summary</h2>
                         <div className="space-y-2">
                             <div className="bg-[#1e212e] rounded-2xl px-3.5 py-2.5 flex items-center justify-between">
                                 <span className="flex items-center gap-2 text-xs text-[#d6d9e4]">
@@ -80,6 +143,7 @@ export default function OverviewTab({
                             </div>
                         </div>
                     </div>
+
                     {/* Live Server Health */}
                     <div className="mt-4 pt-3.5 border-t border-white/[0.06] space-y-2">
                         <div className="flex items-center justify-between">
@@ -126,7 +190,7 @@ export default function OverviewTab({
                             <Activity className="w-3.5 h-3.5 text-[#8e92a4]" />
                         </span>
                         <p className="text-[11px] leading-relaxed text-[#8e92a4]">
-                            Project #{projectId} consensus &amp; golden thresholds synced with SQLite.
+                            Aggregated across {portfolioSummary.totalProjects} project(s) synced with SQLite.
                         </p>
                     </div>
                 </div>
@@ -165,110 +229,99 @@ export default function OverviewTab({
                     </div>
                 </div>
 
-                {/* Dual-Spline Trend Card */}
-                <div className="md:col-span-2 lg:col-span-6 lg:order-2 bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 flex flex-col justify-between">
-                    <div className="flex flex-wrap items-center justify-between gap-2.5 mb-2">
-                        <h2 className="text-base font-medium text-white">Throughput &amp; QA trend</h2>
-                        <div className="flex items-center gap-1 bg-[#0e1016] rounded-full p-1 border border-white/[0.05]">
-                            {['12 months', '30 days', '1 week'].map((win) => (
-                                <button
-                                    key={win}
-                                    type="button"
-                                    onClick={() => setTimeWindow(win)}
-                                    className={`px-2.5 sm:px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer transition ${timeWindow === win
-                                        ? 'bg-[#262938] text-white'
-                                        : 'text-[#8e92a4] hover:text-white'
-                                        }`}
-                                >
-                                    {win}
-                                </button>
-                            ))}
+                {/* Overall Portfolio & Queue Breakdown */}
+                <div className="md:col-span-2 lg:col-span-6 lg:order-2 bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 flex flex-col justify-between space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h2 className="text-base font-medium text-white">All-Projects Workload &amp; QA</h2>
+                            <p className="text-[11px] text-[#8e92a4]">
+                                Live totals across all active projects in SQLite
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => setActiveTab('projects')}
+                            className="text-xs text-[#8e92a4] hover:text-white flex items-center gap-1 cursor-pointer"
+                        >
+                            Projects <ArrowUpRight className="w-3.5 h-3.5" />
+                        </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                        <div className="bg-[#1e212e] rounded-2xl p-3 space-y-1">
+                            <div className="flex items-center justify-between text-[11px] text-[#8e92a4]">
+                                <span>Projects</span>
+                                <FolderKanban className="w-3.5 h-3.5 text-blue-400" />
+                            </div>
+                            <div className="text-lg font-bold text-white font-mono">
+                                {portfolioSummary.totalProjects}
+                            </div>
+                        </div>
+
+                        <div className="bg-[#1e212e] rounded-2xl p-3 space-y-1">
+                            <div className="flex items-center justify-between text-[11px] text-[#8e92a4]">
+                                <span>Open Tasks</span>
+                                <Layers className="w-3.5 h-3.5 text-amber-300" />
+                            </div>
+                            <div className="text-lg font-bold text-white font-mono">
+                                {portfolioSummary.totalOpenTasks}
+                                <span className="text-xs font-normal text-[#8e92a4]">
+                                    /{portfolioSummary.totalQueueTasks}
+                                </span>
+                            </div>
+                        </div>
+
+                        <div className="bg-[#1e212e] rounded-2xl p-3 space-y-1">
+                            <div className="flex items-center justify-between text-[11px] text-[#8e92a4]">
+                                <span>Avg Golden Acc</span>
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                            </div>
+                            <div className="text-lg font-bold text-white font-mono">
+                                {portfolioSummary.avgGoldenAccuracy !== null
+                                    ? `${portfolioSummary.avgGoldenAccuracy}%`
+                                    : '—'}
+                            </div>
+                        </div>
+
+                        <div className="bg-[#1e212e] rounded-2xl p-3 space-y-1">
+                            <div className="flex items-center justify-between text-[11px] text-[#8e92a4]">
+                                <span>Assignments</span>
+                                <Users className="w-3.5 h-3.5 text-purple-300" />
+                            </div>
+                            <div className="text-lg font-bold text-white font-mono">
+                                {portfolioSummary.totalAssignedSlots}
+                            </div>
                         </div>
                     </div>
 
-                    <div className="relative w-full h-44 sm:h-48">
-                        <svg viewBox="0 0 500 205" className="w-full h-full overflow-visible">
-                            {[100, 200, 300, 400].map((tick, idx) => {
-                                const y = 175 - idx * 45;
-                                return (
-                                    <g key={tick}>
-                                        <line
-                                            x1="44"
-                                            y1={y}
-                                            x2="482"
-                                            y2={y}
-                                            stroke="rgba(255,255,255,0.05)"
-                                            strokeDasharray="3 4"
-                                        />
-                                        <text x="8" y={y + 4} fill="#6d7185" fontSize="10">
-                                            {tick}
-                                        </text>
-                                    </g>
-                                );
-                            })}
-
-                            <path
-                                d={toPath(primaryWave)}
-                                fill="none"
-                                stroke="#5b65f6"
-                                strokeWidth="2.5"
-                                strokeLinecap="round"
+                    <div className="bg-[#1e212e] rounded-2xl p-3.5 space-y-2">
+                        <div className="flex items-center justify-between text-xs">
+                            <span className="text-[#d6d9e4] font-medium">Overall Queue Progress</span>
+                            <span className="font-mono text-emerald-400 font-semibold">
+                                {portfolioSummary.completionPct}% ({portfolioSummary.totalCompletedQueueTasks}/
+                                {portfolioSummary.totalQueueTasks} cleared)
+                            </span>
+                        </div>
+                        <div className="w-full h-2 rounded-full bg-[#0e1016] overflow-hidden">
+                            <div
+                                className="h-full bg-[#5b65f6] rounded-full transition-all"
+                                style={{ width: `${portfolioSummary.completionPct}%` }}
                             />
-                            <path
-                                d={toPath(secondaryWave)}
-                                fill="none"
-                                stroke="#e91e63"
-                                strokeWidth="2.5"
-                                strokeLinecap="round"
-                            />
-
-                            <circle cx="264" cy="95" r="5" fill="#5b65f6" stroke="#0c0d12" strokeWidth="2" />
-                            <g transform="translate(216, 38)">
-                                <rect
-                                    width="116"
-                                    height="38"
-                                    rx="10"
-                                    fill="#1e2230"
-                                    stroke="rgba(255,255,255,0.12)"
-                                />
-                                <text x="58" y="16" textAnchor="middle" fill="#c5c9d6" fontSize="9.5">
-                                    Project #{projectId}
-                                </text>
-                                <text
-                                    x="58"
-                                    y="29"
-                                    textAnchor="middle"
-                                    fill="#ffffff"
-                                    fontSize="10"
-                                    fontWeight="600"
-                                >
-                                    {totalSubmitted} Tasks Synced
-                                </text>
-                            </g>
-
-                            {['24 Aug', '31 Aug', '7 Sept', '14 Sept', '21 Sept', '28 Sept'].map((lbl, i) => (
-                                <text
-                                    key={lbl}
-                                    x={48 + i * 76}
-                                    y="198"
-                                    textAnchor="middle"
-                                    fill="#6d7185"
-                                    fontSize="10"
-                                >
-                                    {lbl}
-                                </text>
-                            ))}
-                        </svg>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8e92a4] pt-0.5">
+                            <span>QA Threshold Passed: {portfolioSummary.qaPassedCount} record(s)</span>
+                            <span>Unpaid INR Total: ₹{Number(totalUnpaid || 0).toFixed(2)}</span>
+                        </div>
                     </div>
                 </div>
             </div>
 
             {/* Bottom 3-Column Bento Row */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-4 sm:gap-5">
-                {/* Annotator QA & Disputes */}
+                {/* Annotator QA Summary */}
                 <div className="md:col-span-2 lg:col-span-6 bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-4">
                     <div className="flex items-center justify-between">
-                        <h2 className="text-base font-medium text-white">Annotator QA &amp; Disputes</h2>
+                        <h2 className="text-base font-medium text-white">Annotator QA Overview</h2>
                         <button
                             type="button"
                             onClick={() => setActiveTab('payouts')}
@@ -281,7 +334,7 @@ export default function OverviewTab({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         {stats.slice(0, 2).map((row, idx) => (
                             <div
-                                key={`${row.project_id}-${row.annotator_email}`}
+                                key={`${row.project_id}-${row.annotator_email || row.username || idx}`}
                                 className="bg-[#1e212e] rounded-2xl p-4 flex flex-col justify-between gap-3"
                             >
                                 <div className="flex items-center justify-between gap-2">
@@ -315,7 +368,7 @@ export default function OverviewTab({
                                             {row.username || 'annotator'}
                                         </div>
                                         <div className="text-[10px] text-[#8e92a4] truncate font-mono">
-                                            {row.annotator_email}
+                                            {row.annotator_email || `Project #${row.project_id}`}
                                         </div>
                                     </div>
                                 </div>
@@ -328,51 +381,12 @@ export default function OverviewTab({
                             </div>
                         )}
                     </div>
-
-                    {adjudicationTasks.length > 0 && (
-                        <div className="pt-2 space-y-2">
-                            <div className="text-xs font-medium text-amber-300">
-                                Needs Adjudication ({adjudicationTasks.length})
-                            </div>
-                            {adjudicationTasks.map((t) => (
-                                <div
-                                    key={t.id}
-                                    className="bg-[#101218] border border-white/[0.06] rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
-                                >
-                                    <div className="min-w-0 flex-1">
-                                        <div className="font-semibold text-white">
-                                            Task #{t.id}:{' '}
-                                            <span className="font-normal text-[#c5c9d6]">{t.redacted_text}</span>
-                                        </div>
-                                    </div>
-                                    <div className="flex items-center gap-2 w-full sm:w-auto">
-                                        <input
-                                            type="text"
-                                            placeholder="Gold label"
-                                            value={adjudicateLabels[t.id] || ''}
-                                            onChange={(e) =>
-                                                setAdjudicateLabels((prev) => ({ ...prev, [t.id]: e.target.value }))
-                                            }
-                                            className="flex-1 sm:w-32 bg-[#1e212e] border border-white/[0.1] rounded-lg px-2.5 py-1.5 text-xs text-white"
-                                        />
-                                        <button
-                                            type="button"
-                                            onClick={() => onAdjudicate(t.id)}
-                                            className="bg-[#2563eb] hover:bg-blue-500 text-white font-medium px-3.5 py-1.5 rounded-lg cursor-pointer shrink-0"
-                                        >
-                                            Resolve
-                                        </button>
-                                    </div>
-                                </div>
-                            ))}
-                        </div>
-                    )}
                 </div>
 
                 {/* Overlapping Circle Statistics Card */}
                 <div className="md:col-span-1 lg:col-span-3 bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 flex flex-col justify-between">
                     <div className="flex items-center justify-between">
-                        <h2 className="text-base font-medium text-white">Statistics</h2>
+                        <h2 className="text-base font-medium text-white">Overall Statistics</h2>
                         <button
                             type="button"
                             onClick={() => setActiveTab('payouts')}

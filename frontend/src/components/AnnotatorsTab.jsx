@@ -1,7 +1,43 @@
 import { useCallback, useMemo, useState } from 'react';
-import { KeyRound, Search, Trash2 } from 'lucide-react';
+import {
+    CheckCircle2,
+    ChevronDown,
+    ChevronUp,
+    Download,
+    KeyRound,
+    Search,
+    ShieldCheck,
+    Trash2,
+} from 'lucide-react';
 import { apiRequest } from '../api/client';
 import ConfirmModal from './ConfirmModal';
+
+function downloadAnnotatorNdaProof(ann) {
+    const lines = [
+        'INDICOPS — ANNOTATOR NDA & KYC COMPLIANCE RECORD',
+        `Annotator: ${ann.full_name} (@${ann.username})`,
+        `Email: ${ann.email || '—'} | Phone: ${ann.phone || '—'}`,
+        `Guidelines Accepted: ${ann.guidelines_accepted ? 'YES' : 'NO'}`,
+        `NDA Signed: ${ann.nda_signed ? 'YES' : 'NO'}`,
+        `NDA Version: ${ann.nda_version || '—'}`,
+        `Electronic Signature: ${ann.nda_signature_name || '—'}`,
+        `Accepted At (UTC): ${ann.nda_accepted_at || '—'}`,
+        `Client IP Address: ${ann.nda_ip_address || '—'}`,
+        `KYC Verified: ${ann.kyc_verified ? 'YES' : 'NO'} | PAN/ID: ${ann.kyc_pan_or_id || '—'}`,
+        `Residential Address: ${ann.kyc_address || '—'}`,
+        `Bank Account: ${ann.bank_account_number || '—'} | IFSC: ${ann.ifsc_code || '—'} | Branch: ${ann.bank_branch || '—'}`,
+        `UPI ID: ${ann.upi_id || '—'}`,
+    ];
+    const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `NDA_Compliance_Record_${ann.username}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+}
 
 export default function AnnotatorsTab({
     canManageAnnotators = true,
@@ -11,6 +47,8 @@ export default function AnnotatorsTab({
     notify,
 }) {
     const [searchQuery, setSearchQuery] = useState('');
+    const [expandedUsername, setExpandedUsername] = useState(null);
+
     const [annForm, setAnnForm] = useState({
         username: '',
         password: '',
@@ -27,6 +65,11 @@ export default function AnnotatorsTab({
         full_name: '',
         phone: '',
         upi_id: '',
+        bank_account_number: '',
+        ifsc_code: '',
+        bank_branch: '',
+        kyc_pan_or_id: '',
+        kyc_address: '',
         active: true,
         nda_signed: false,
         kyc_verified: false,
@@ -55,11 +98,19 @@ export default function AnnotatorsTab({
             (a) =>
                 (a.full_name || '').toLowerCase().includes(q) ||
                 (a.username || '').toLowerCase().includes(q) ||
+                (a.email || '').toLowerCase().includes(q) ||
                 (a.upi_id || '').toLowerCase().includes(q) ||
                 (a.phone || '').toLowerCase().includes(q) ||
+                (a.kyc_pan_or_id || '').toLowerCase().includes(q) ||
+                (a.nda_version || '').toLowerCase().includes(q) ||
+                (a.nda_signature_name || '').toLowerCase().includes(q) ||
                 String(a.id || '').includes(q)
         );
     }, [annotators, searchQuery]);
+
+    const toggleExpandRow = (username) => {
+        setExpandedUsername((prev) => (prev === username ? null : username));
+    };
 
     const requestDeleteAnnotator = (annotator) => {
         setConfirmState({
@@ -76,33 +127,6 @@ export default function AnnotatorsTab({
                         method: 'DELETE',
                     });
                     notify('success', `Deleted annotator @${annotator.username}.`);
-                    await onRefreshAnnotators();
-                    closeConfirm();
-                } catch (err) {
-                    notify('error', err.message);
-                    closeConfirm();
-                }
-            },
-        });
-    };
-
-    const requestDeleteUserAccount = (targetUser) => {
-        setConfirmState({
-            open: true,
-            title: `Delete User @${targetUser.username}?`,
-            message: `Permanently delete user @${targetUser.username} (${targetUser.role})?`,
-            confirmLabel: 'Delete User',
-            loading: false,
-            onConfirm: async () => {
-                setConfirmState((prev) => ({ ...prev, loading: true }));
-                try {
-                    await apiRequest(`/auth/users/${encodeURIComponent(targetUser.username)}`, {
-                        method: 'DELETE',
-                    });
-                    notify('success', `Deleted user @${targetUser.username}.`);
-                    if (typeof onRefreshUsers === 'function') {
-                        await onRefreshUsers();
-                    }
                     await onRefreshAnnotators();
                     closeConfirm();
                 } catch (err) {
@@ -181,6 +205,11 @@ export default function AnnotatorsTab({
             full_name: row.full_name || '',
             phone: row.phone || '',
             upi_id: row.upi_id || '',
+            bank_account_number: row.bank_account_number || '',
+            ifsc_code: row.ifsc_code || '',
+            bank_branch: row.bank_branch || '',
+            kyc_pan_or_id: row.kyc_pan_or_id || '',
+            kyc_address: row.kyc_address || '',
             active: Boolean(row.active),
             nda_signed: Boolean(row.nda_signed),
             kyc_verified: Boolean(row.kyc_verified),
@@ -196,6 +225,11 @@ export default function AnnotatorsTab({
                     full_name: editDraft.full_name.trim(),
                     phone: editDraft.phone.trim(),
                     upi_id: editDraft.upi_id.trim(),
+                    bank_account_number: editDraft.bank_account_number.trim(),
+                    ifsc_code: editDraft.ifsc_code.trim().toUpperCase(),
+                    bank_branch: editDraft.bank_branch.trim(),
+                    kyc_pan_or_id: editDraft.kyc_pan_or_id.trim().toUpperCase(),
+                    kyc_address: editDraft.kyc_address.trim(),
                     active: editDraft.active,
                     nda_signed: editDraft.nda_signed,
                     kyc_verified: editDraft.kyc_verified,
@@ -249,7 +283,7 @@ export default function AnnotatorsTab({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                         <h2 className="text-base font-medium text-white">Issue Annotator Studio Account</h2>
                         <span className="text-[11px] text-[#8e92a4]">
-                            Annotators sign in at <span className="font-mono text-emerald-400">/studio</span> and set a permanent password on first login
+                            Annotators sign in at <span className="font-mono text-emerald-400">/studio</span> and complete onboarding &amp; NDA
                         </span>
                     </div>
 
@@ -330,15 +364,20 @@ export default function AnnotatorsTab({
 
                 <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-4">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        <h2 className="text-base font-medium text-white">
-                            Annotator Directory ({filteredAnnotators.length})
-                        </h2>
+                        <div>
+                            <h2 className="text-base font-medium text-white">
+                                Annotator Directory ({filteredAnnotators.length})
+                            </h2>
+                            <p className="text-[11px] text-[#8e92a4]">
+                                Click any annotator row to view full KYC, bank payout, and NDA signature details
+                            </p>
+                        </div>
                         <div className="relative flex items-center w-full sm:w-64">
                             <Search className="w-3.5 h-3.5 text-[#8e92a4] left-3 absolute" />
                             <input
                                 value={searchQuery}
                                 onChange={(e) => setSearchQuery(e.target.value)}
-                                placeholder="Filter by name, UPI, ID..."
+                                placeholder="Filter by name, PAN, UPI, ID..."
                                 className="w-full bg-[#0e1016] border border-white/[0.08] rounded-full pl-8 pr-4 py-2 text-xs text-white"
                             />
                         </div>
@@ -348,8 +387,10 @@ export default function AnnotatorsTab({
                         {filteredAnnotators.map((row) => {
                             const isEditing = editingUsername === row.username;
                             const isResetting = resettingUser === row.username;
+                            const isExpanded = expandedUsername === row.username;
+
                             return (
-                                <li key={row.id || row.username} className="p-4 transition hover:bg-[#232736]">
+                                <li key={row.id || row.username} className="p-4 transition hover:bg-[#232736] space-y-3">
                                     {isEditing ? (
                                         <form onSubmit={(e) => handleSaveListEdit(e, row)} className="space-y-3">
                                             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -386,6 +427,61 @@ export default function AnnotatorsTab({
                                                         setEditDraft((prev) => ({ ...prev, upi_id: e.target.value }))
                                                     }
                                                     className="w-full bg-[#0e1016] border border-white/[0.1] rounded-xl px-3 py-2 text-xs font-mono text-white"
+                                                />
+                                                <input
+                                                    placeholder="PAN / Tax ID"
+                                                    value={editDraft.kyc_pan_or_id}
+                                                    onChange={(e) =>
+                                                        setEditDraft((prev) => ({
+                                                            ...prev,
+                                                            kyc_pan_or_id: e.target.value,
+                                                        }))
+                                                    }
+                                                    className="w-full bg-[#0e1016] border border-white/[0.1] rounded-xl px-3 py-2 text-xs font-mono uppercase text-white"
+                                                />
+                                                <input
+                                                    placeholder="Bank Account Number"
+                                                    value={editDraft.bank_account_number}
+                                                    onChange={(e) =>
+                                                        setEditDraft((prev) => ({
+                                                            ...prev,
+                                                            bank_account_number: e.target.value,
+                                                        }))
+                                                    }
+                                                    className="w-full bg-[#0e1016] border border-white/[0.1] rounded-xl px-3 py-2 text-xs font-mono text-white"
+                                                />
+                                                <input
+                                                    placeholder="IFSC Code"
+                                                    value={editDraft.ifsc_code}
+                                                    onChange={(e) =>
+                                                        setEditDraft((prev) => ({
+                                                            ...prev,
+                                                            ifsc_code: e.target.value,
+                                                        }))
+                                                    }
+                                                    className="w-full bg-[#0e1016] border border-white/[0.1] rounded-xl px-3 py-2 text-xs font-mono uppercase text-white"
+                                                />
+                                                <input
+                                                    placeholder="Bank Branch"
+                                                    value={editDraft.bank_branch}
+                                                    onChange={(e) =>
+                                                        setEditDraft((prev) => ({
+                                                            ...prev,
+                                                            bank_branch: e.target.value,
+                                                        }))
+                                                    }
+                                                    className="w-full bg-[#0e1016] border border-white/[0.1] rounded-xl px-3 py-2 text-xs text-white"
+                                                />
+                                                <input
+                                                    placeholder="Residential / KYC Address"
+                                                    value={editDraft.kyc_address}
+                                                    onChange={(e) =>
+                                                        setEditDraft((prev) => ({
+                                                            ...prev,
+                                                            kyc_address: e.target.value,
+                                                        }))
+                                                    }
+                                                    className="w-full sm:col-span-2 bg-[#0e1016] border border-white/[0.1] rounded-xl px-3 py-2 text-xs text-white"
                                                 />
                                             </div>
 
@@ -476,86 +572,193 @@ export default function AnnotatorsTab({
                                             </div>
                                         </form>
                                     ) : (
-                                        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                                            <div className="min-w-0 space-y-1">
-                                                <div className="flex flex-wrap items-center gap-2">
-                                                    <span className="text-sm font-semibold text-white">{row.full_name}</span>
-                                                    <span className="text-xs text-[#8e92a4]">@{row.username}</span>
-                                                    <span className="text-xs font-mono text-emerald-400">
-                                                        {row.upi_id || 'No UPI yet'}
-                                                    </span>
-                                                    {row.must_change_password && (
-                                                        <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-500/15 text-amber-300">
-                                                            Pending First Reset
+                                        <>
+                                            <div
+                                                role="button"
+                                                tabIndex={0}
+                                                aria-expanded={isExpanded}
+                                                onClick={() => toggleExpandRow(row.username)}
+                                                onKeyDown={(e) => {
+                                                    if (e.key === 'Enter' || e.key === ' ') {
+                                                        e.preventDefault();
+                                                        toggleExpandRow(row.username);
+                                                    }
+                                                }}
+                                                className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 cursor-pointer select-none"
+                                            >
+                                                <div className="min-w-0 space-y-1">
+                                                    <div className="flex flex-wrap items-center gap-2">
+                                                        <span className="text-sm font-semibold text-white">{row.full_name}</span>
+                                                        <span className="text-xs text-[#8e92a4]">@{row.username}</span>
+                                                        <span className="text-xs font-mono text-emerald-400">
+                                                            {row.upi_id || 'No UPI yet'}
                                                         </span>
-                                                    )}
+                                                        {row.nda_version && (
+                                                            <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-blue-500/15 text-blue-300 border border-blue-500/25">
+                                                                NDA {row.nda_version}
+                                                            </span>
+                                                        )}
+                                                        {row.must_change_password && (
+                                                            <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-500/15 text-amber-300">
+                                                                Pending First Reset
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                    <div className="text-[11px] font-mono text-[#8e92a4] truncate">
+                                                        ID #{row.id}
+                                                        {row.phone ? ` · ${row.phone}` : ''}
+                                                        {row.kyc_pan_or_id ? ` · PAN: ${row.kyc_pan_or_id}` : ''}
+                                                        {row.nda_accepted_at ? ` · Signed ${row.nda_accepted_at}` : ''}
+                                                    </div>
                                                 </div>
-                                                <div className="text-[11px] font-mono text-[#8e92a4] truncate">
-                                                    ID #{row.id}
-                                                    {row.phone ? ` · ${row.phone}` : ''}
+
+                                                <div
+                                                    onClick={(e) => e.stopPropagation()}
+                                                    className="flex flex-wrap items-center gap-1.5 shrink-0"
+                                                >
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleQuickComplianceToggle(row, 'active')}
+                                                        className={`px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer ${row.active
+                                                            ? 'bg-emerald-500/15 text-emerald-300'
+                                                            : 'bg-[#2a2e42] text-[#8e92a4]'
+                                                            }`}
+                                                    >
+                                                        {row.active ? 'Active' : 'Inactive'}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleQuickComplianceToggle(row, 'nda_signed')}
+                                                        className={`px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer ${row.nda_signed
+                                                            ? 'bg-blue-500/20 text-blue-300'
+                                                            : 'bg-rose-500/15 text-rose-300'
+                                                            }`}
+                                                    >
+                                                        NDA {row.nda_signed ? '✓' : '×'}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleQuickComplianceToggle(row, 'kyc_verified')}
+                                                        className={`px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer ${row.kyc_verified
+                                                            ? 'bg-emerald-500/15 text-emerald-300'
+                                                            : 'bg-rose-500/15 text-rose-300'
+                                                            }`}
+                                                    >
+                                                        KYC {row.kyc_verified ? '✓' : '×'}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => toggleExpandRow(row.username)}
+                                                        className="px-2.5 py-1 rounded-full bg-[#252836] hover:bg-[#313547] text-[11px] font-medium text-[#d6d9e4] inline-flex items-center gap-1 cursor-pointer"
+                                                    >
+                                                        <ShieldCheck className="w-3 h-3 text-emerald-400" />
+                                                        <span>Details</span>
+                                                        {isExpanded ? (
+                                                            <ChevronUp className="w-3 h-3" />
+                                                        ) : (
+                                                            <ChevronDown className="w-3 h-3" />
+                                                        )}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            setResettingUser(row.username);
+                                                            setTempResetPassword('');
+                                                        }}
+                                                        className="px-2.5 py-1 rounded-full bg-[#252836] hover:bg-[#313547] text-[11px] font-medium text-amber-200 inline-flex items-center gap-1 cursor-pointer"
+                                                    >
+                                                        <KeyRound className="w-3 h-3" /> Reset PW
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => startEditingAnnotator(row)}
+                                                        className="px-3 py-1 rounded-full bg-[#252836] hover:bg-[#313547] text-[11px] font-medium text-white cursor-pointer"
+                                                    >
+                                                        Edit
+                                                    </button>
+                                                    {canManageAnnotators && (
+                                                        <button
+                                                            type="button"
+                                                            title={`Delete @${row.username}`}
+                                                            onClick={() => requestDeleteAnnotator(row)}
+                                                            className="px-2.5 py-1 rounded-full bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                                                        >
+                                                            <Trash2 className="w-3 h-3" /> Delete
+                                                        </button>
+                                                    )}
                                                 </div>
                                             </div>
 
-                                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                                                <button
-                                                    type="button"
-                                                    onClick={() => handleQuickComplianceToggle(row, 'active')}
-                                                    className={`px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer ${row.active
-                                                        ? 'bg-emerald-500/15 text-emerald-300'
-                                                        : 'bg-[#2a2e42] text-[#8e92a4]'
-                                                        }`}
-                                                >
-                                                    {row.active ? 'Active' : 'Inactive'}
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => handleQuickComplianceToggle(row, 'nda_signed')}
-                                                    className={`px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer ${row.nda_signed
-                                                        ? 'bg-blue-500/20 text-blue-300'
-                                                        : 'bg-rose-500/15 text-rose-300'
-                                                        }`}
-                                                >
-                                                    NDA {row.nda_signed ? '✓' : '×'}
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => handleQuickComplianceToggle(row, 'kyc_verified')}
-                                                    className={`px-3 py-1 rounded-full text-[11px] font-medium cursor-pointer ${row.kyc_verified
-                                                        ? 'bg-emerald-500/15 text-emerald-300'
-                                                        : 'bg-rose-500/15 text-rose-300'
-                                                        }`}
-                                                >
-                                                    KYC {row.kyc_verified ? '✓' : '×'}
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => {
-                                                        setResettingUser(row.username);
-                                                        setTempResetPassword('');
-                                                    }}
-                                                    className="px-2.5 py-1 rounded-full bg-[#252836] hover:bg-[#313547] text-[11px] font-medium text-amber-200 inline-flex items-center gap-1 cursor-pointer"
-                                                >
-                                                    <KeyRound className="w-3 h-3" /> Reset PW
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => startEditingAnnotator(row)}
-                                                    className="px-3 py-1 rounded-full bg-[#252836] hover:bg-[#313547] text-[11px] font-medium text-white cursor-pointer"
-                                                >
-                                                    Edit
-                                                </button>
-                                                {canManageAnnotators && (
-                                                    <button
-                                                        type="button"
-                                                        title={`Delete @${row.username}`}
-                                                        onClick={() => requestDeleteAnnotator(row)}
-                                                        className="px-2.5 py-1 rounded-full bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
-                                                    >
-                                                        <Trash2 className="w-3 h-3" /> Delete
-                                                    </button>
-                                                )}
-                                            </div>
-                                        </div>
+                                            {isExpanded && (
+                                                <div className="bg-[#12141c] border border-white/[0.06] rounded-2xl p-4 text-[11px] space-y-3">
+                                                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/[0.06]">
+                                                        <span className="font-semibold text-white inline-flex items-center gap-1.5">
+                                                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                                                            Full KYC, Bank Payout &amp; NDA Record
+                                                        </span>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => downloadAnnotatorNdaProof(row)}
+                                                            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-300 font-medium cursor-pointer"
+                                                        >
+                                                            <Download className="w-3 h-3" />
+                                                            <span>Download NDA Record</span>
+                                                        </button>
+                                                    </div>
+
+                                                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-[#a6aab8] font-mono">
+                                                        <div>
+                                                            Full Name: <span className="text-white">{row.full_name || '—'}</span>
+                                                        </div>
+                                                        <div>
+                                                            Email: <span className="text-white">{row.email || '—'}</span>
+                                                        </div>
+                                                        <div>
+                                                            Phone: <span className="text-white">{row.phone || '—'}</span>
+                                                        </div>
+                                                        <div>
+                                                            PAN / Tax ID: <span className="text-white">{row.kyc_pan_or_id || '—'}</span>
+                                                        </div>
+                                                        <div>
+                                                            KYC Status: <span className={row.kyc_verified ? 'text-emerald-300' : 'text-rose-300'}>{row.kyc_verified ? 'Verified' : 'Unverified'}</span>
+                                                        </div>
+                                                        <div>
+                                                            Guidelines: <span className="text-white">{row.guidelines_accepted ? 'Accepted' : 'Pending'}</span>
+                                                        </div>
+                                                        <div className="sm:col-span-2 lg:col-span-3">
+                                                            Residential Address: <span className="text-white">{row.kyc_address || '—'}</span>
+                                                        </div>
+                                                        <div>
+                                                            Bank Account #: <span className="text-white">{row.bank_account_number || (row.bank_account_last4 ? `••••${row.bank_account_last4}` : '—')}</span>
+                                                        </div>
+                                                        <div>
+                                                            IFSC Code: <span className="text-white">{row.ifsc_code || '—'}</span>
+                                                        </div>
+                                                        <div>
+                                                            Branch Name: <span className="text-white">{row.bank_branch || '—'}</span>
+                                                        </div>
+                                                        <div>
+                                                            UPI ID: <span className="text-emerald-300">{row.upi_id || '—'}</span>
+                                                        </div>
+                                                        <div>
+                                                            NDA Signed: <span className={row.nda_signed ? 'text-blue-300' : 'text-rose-300'}>{row.nda_signed ? 'Yes' : 'No'}</span>
+                                                        </div>
+                                                        <div>
+                                                            NDA Version: <span className="text-white">{row.nda_version || '—'}</span>
+                                                        </div>
+                                                        <div>
+                                                            NDA Signature: <span className="text-white">{row.nda_signature_name || '—'}</span>
+                                                        </div>
+                                                        <div>
+                                                            NDA Accepted At: <span className="text-white">{row.nda_accepted_at || '—'}</span>
+                                                        </div>
+                                                        <div>
+                                                            Client IP: <span className="text-white">{row.nda_ip_address || '—'}</span>
+                                                        </div>
+                                                    </div>
+                                                </div>
+                                            )}
+                                        </>
                                     )}
                                 </li>
                             );

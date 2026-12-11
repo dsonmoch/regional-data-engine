@@ -1,10 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+    Bell,
+    ChevronDown,
+    ChevronUp,
     Database,
+    Download,
+    FileText,
     FolderKanban,
     Pencil,
     Plus,
     RefreshCw,
+    Tag,
     Trash2,
     Upload,
     Users,
@@ -40,14 +46,22 @@ const INITIAL_SOURCE_FORM = {
 
 export default function ProjectsArgillaTab({
     canManageProjects = true,
-    projectId,
-    setProjectId,
-    projects,
-    workspacesData,
+    projects = [],
+    workspacesData = { workspaces: [], users: [] },
     onRefreshProjects,
     onRefreshOverview,
+    onOpenAdjudicationPage,
     notify,
 }) {
+    // Expanded project row state
+    const [expandedProjectId, setExpandedProjectId] = useState(null);
+    const [detailsByProjectId, setDetailsByProjectId] = useState({});
+    const [loadingDetailsId, setLoadingDetailsId] = useState(null);
+    const [exportingProjectId, setExportingProjectId] = useState(null);
+
+    // Independent local project state for popups inside this tab
+    const [localProjectId, setLocalProjectId] = useState(null);
+
     // Project Create / Edit Modal
     const [projectModalOpen, setProjectModalOpen] = useState(false);
     const [editingProjectId, setEditingProjectId] = useState(null);
@@ -66,6 +80,9 @@ export default function ProjectsArgillaTab({
     const [syncingSourceId, setSyncingSourceId] = useState(null);
     const [newSource, setNewSource] = useState(INITIAL_SOURCE_FORM);
 
+    // Per-project adjudication pending counts (for notification badges)
+    const [adjudicationCountsByProject, setAdjudicationCountsByProject] = useState({});
+
     const [confirmState, setConfirmState] = useState({
         open: false,
         title: '',
@@ -79,18 +96,22 @@ export default function ProjectsArgillaTab({
         setConfirmState((prev) => ({ ...prev, open: false, loading: false, onConfirm: null }));
     }, []);
 
-    const selectedProject = useMemo(
-        () => projects.find((p) => Number(p.id) === Number(projectId)) || projects[0] || null,
-        [projects, projectId]
-    );
+    const targetProject = useMemo(() => {
+        const activeId = popupProjectId ?? localProjectId;
+        return projects.find((p) => Number(p.id) === Number(activeId)) || projects[0] || null;
+    }, [projects, popupProjectId, localProjectId]);
 
-    const targetProject = useMemo(
-        () => projects.find((p) => Number(p.id) === Number(popupProjectId)) || selectedProject || null,
-        [projects, popupProjectId, selectedProject]
-    );
-
-    const targetProjectId = targetProject?.id ?? projectId;
+    const targetProjectId = targetProject?.id ?? null;
     const targetProjectName = targetProject?.name || 'Project';
+
+    const totalPendingAdjudications = useMemo(
+        () =>
+            Object.values(adjudicationCountsByProject).reduce(
+                (sum, count) => sum + Number(count || 0),
+                0
+            ),
+        [adjudicationCountsByProject]
+    );
 
     const annotatorOptions = useMemo(
         () =>
@@ -102,6 +123,149 @@ export default function ProjectsArgillaTab({
         [workspacesData.users]
     );
 
+    const loadAdjudicationCounts = useCallback(async () => {
+        if (!Array.isArray(projects) || projects.length === 0) {
+            setAdjudicationCountsByProject({});
+            return;
+        }
+        const entries = await Promise.all(
+            projects.map(async (proj) => {
+                try {
+                    const res = await apiRequest('/qa/adjudication', {
+                        params: { project_id: Number(proj.id) },
+                    });
+                    const count = Array.isArray(res?.tasks) ? res.tasks.length : 0;
+                    return [Number(proj.id), count];
+                } catch {
+                    return [Number(proj.id), 0];
+                }
+            })
+        );
+        setAdjudicationCountsByProject(Object.fromEntries(entries));
+    }, [projects]);
+
+    useEffect(() => {
+        loadAdjudicationCounts();
+    }, [loadAdjudicationCounts]);
+
+    const getProjectExportReadiness = useCallback(
+        (proj) => {
+            const pid = Number(proj.id);
+            const totalTasks = Number(proj.total_tasks ?? 0);
+            const openTasks = Number(proj.open_tasks ?? 0);
+            const pendingAdjudications = Number(adjudicationCountsByProject[pid] ?? 0);
+
+            const hasTasks = totalTasks > 0;
+            const annotationsComplete = hasTasks && openTasks === 0;
+            const adjudicationsComplete = pendingAdjudications === 0;
+            const canExport = annotationsComplete && adjudicationsComplete;
+
+            let reason = '';
+            if (!hasTasks) {
+                reason = 'Import tasks before exporting';
+            } else if (!annotationsComplete && !adjudicationsComplete) {
+                reason = `${openTasks} open task(s) and ${pendingAdjudications} adjudication(s) pending`;
+            } else if (!annotationsComplete) {
+                reason = `${openTasks} open task(s) remaining`;
+            } else if (!adjudicationsComplete) {
+                reason = `${pendingAdjudications} adjudication(s) pending resolution`;
+            }
+
+            return { canExport, reason };
+        },
+        [adjudicationCountsByProject]
+    );
+
+    const loadProjectFullDetails = useCallback(async (pid) => {
+        if (!pid) return;
+        setLoadingDetailsId(Number(pid));
+        try {
+            const [assignRes, sourcesRes, statsRes] = await Promise.all([
+                apiRequest(`/projects/${Number(pid)}/assignments`).catch(() => ({ assignments: [] })),
+                apiRequest(`/projects/${Number(pid)}/sources`).catch(() => ({ sources: [] })),
+                apiRequest('/stats', { params: { project_id: Number(pid) } }).catch(() => ({
+                    annotators: [],
+                })),
+            ]);
+            setDetailsByProjectId((prev) => ({
+                ...prev,
+                [Number(pid)]: {
+                    assignments: Array.isArray(assignRes?.assignments) ? assignRes.assignments : [],
+                    sources: Array.isArray(sourcesRes?.sources) ? sourcesRes.sources : [],
+                    stats: Array.isArray(statsRes?.annotators) ? statsRes.annotators : [],
+                },
+            }));
+        } finally {
+            setLoadingDetailsId(null);
+        }
+    }, []);
+
+    const handleToggleProjectRow = async (proj) => {
+        const pid = Number(proj.id);
+        const nextExpanded = Number(expandedProjectId) === pid ? null : pid;
+        setExpandedProjectId(nextExpanded);
+        setLocalProjectId(pid);
+        if (nextExpanded !== null) {
+            await loadProjectFullDetails(pid);
+        }
+    };
+
+    const handleExportProject = async (proj, { approvedOnly = false } = {}) => {
+        const { canExport, reason } = getProjectExportReadiness(proj);
+        if (!canExport) {
+            notify('error', `Cannot export "${proj.name}": ${reason}.`);
+            return;
+        }
+
+        const pid = Number(proj.id);
+        setExportingProjectId(pid);
+        try {
+            const res = await apiRequest(`/projects/${pid}/export`, {
+                params: {
+                    format: 'json',
+                    approved_only: approvedOnly ? 'true' : 'false',
+                },
+            });
+            const items = Array.isArray(res?.items) ? res.items : [];
+            if (items.length === 0) {
+                notify(
+                    'error',
+                    approvedOnly
+                        ? `No approved annotations found to export for "${proj.name}".`
+                        : `No submitted annotations found to export for "${proj.name}".`
+                );
+                return;
+            }
+
+            const jsonlBody = items.map((row) => JSON.stringify(row)).join('\n');
+            const blob = new Blob([jsonlBody], {
+                type: 'application/x-ndjson;charset=utf-8;',
+            });
+            const url = URL.createObjectURL(blob);
+            const slug = (proj.name || `project_${pid}`)
+                .toLowerCase()
+                .replace(/[^a-z0-9]+/g, '_')
+                .replace(/^_|_$/g, '');
+            const suffix = approvedOnly ? 'approved' : 'all';
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `${slug || `project_${pid}`}_${suffix}_annotations.jsonl`;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+
+            notify(
+                'success',
+                `Exported ${items.length} ${approvedOnly ? 'approved ' : ''}annotation(s) from "${proj.name}".`
+            );
+        } catch (err) {
+            notify('error', err.message || 'Failed to export annotations.');
+        } finally {
+            setExportingProjectId(null);
+        }
+    };
+
     const loadAssignmentsFor = useCallback(async (pid) => {
         if (!pid) {
             setAssignedWorkers([]);
@@ -109,7 +273,15 @@ export default function ProjectsArgillaTab({
         }
         try {
             const res = await apiRequest(`/projects/${Number(pid)}/assignments`);
-            setAssignedWorkers(res.assignments || []);
+            const list = res.assignments || [];
+            setAssignedWorkers(list);
+            setDetailsByProjectId((prev) => ({
+                ...prev,
+                [Number(pid)]: {
+                    ...(prev[Number(pid)] || { sources: [], stats: [] }),
+                    assignments: list,
+                },
+            }));
         } catch {
             setAssignedWorkers([]);
         }
@@ -122,7 +294,15 @@ export default function ProjectsArgillaTab({
         }
         try {
             const res = await apiRequest(`/projects/${Number(pid)}/sources`);
-            setSources(res.sources || []);
+            const list = res.sources || [];
+            setSources(list);
+            setDetailsByProjectId((prev) => ({
+                ...prev,
+                [Number(pid)]: {
+                    ...(prev[Number(pid)] || { assignments: [], stats: [] }),
+                    sources: list,
+                },
+            }));
         } catch {
             setSources([]);
         }
@@ -167,8 +347,7 @@ export default function ProjectsArgillaTab({
         setProjectModalOpen(true);
     };
 
-    const openEditProjectModal = (e, proj) => {
-        e.stopPropagation();
+    const openEditProjectModal = (proj) => {
         if (!canManageProjects) {
             notify('error', 'Manage Projects permission is required.');
             return;
@@ -187,9 +366,8 @@ export default function ProjectsArgillaTab({
         setProjectModalOpen(true);
     };
 
-    const openProjectPopup = (e, proj, mode) => {
-        e.stopPropagation();
-        setProjectId(proj.id);
+    const openProjectPopup = (proj, mode) => {
+        setLocalProjectId(proj.id);
         setPopupProjectId(proj.id);
         setActivePopup(mode);
         if (mode === 'assign') loadAssignmentsFor(proj.id);
@@ -250,13 +428,14 @@ export default function ProjectsArgillaTab({
                     body,
                 });
                 notify('success', `Updated project "${res.project.name}".`);
+                await loadProjectFullDetails(editingProjectId);
             } else {
                 const res = await apiRequest('/projects', {
                     method: 'POST',
                     body,
                 });
                 notify('success', `Created project "${res.project.name}".`);
-                setProjectId(res.project.id);
+                setLocalProjectId(res.project.id);
             }
 
             setSavingProject(false);
@@ -269,8 +448,7 @@ export default function ProjectsArgillaTab({
         }
     };
 
-    const requestDeleteProject = (e, proj) => {
-        e.stopPropagation();
+    const requestDeleteProject = (proj) => {
         if (!canManageProjects) {
             notify('error', 'Manage Projects permission is required.');
             return;
@@ -286,12 +464,14 @@ export default function ProjectsArgillaTab({
                 try {
                     await apiRequest(`/projects/${Number(proj.id)}`, { method: 'DELETE' });
                     notify('success', `Deleted project "${proj.name}".`);
-                    if (Number(projectId) === Number(proj.id)) {
-                        const remaining = projects.filter((p) => Number(p.id) !== Number(proj.id));
-                        setProjectId(remaining[0]?.id || '');
+                    if (Number(localProjectId) === Number(proj.id)) {
+                        setLocalProjectId(null);
                     }
                     if (Number(popupProjectId) === Number(proj.id)) {
                         setActivePopup(null);
+                    }
+                    if (Number(expandedProjectId) === Number(proj.id)) {
+                        setExpandedProjectId(null);
                     }
                     await Promise.all([onRefreshProjects(), onRefreshOverview()]);
                     closeConfirm();
@@ -309,6 +489,7 @@ export default function ProjectsArgillaTab({
             notify('error', 'Manage Projects permission is required.');
             return;
         }
+        if (!targetProjectId) return;
         if (!selectedUserIds.length) {
             notify('error', 'Select at least one annotator to assign.');
             return;
@@ -323,17 +504,14 @@ export default function ProjectsArgillaTab({
             setAssignedWorkers(res.assignments || []);
             setSelectedUserIds([]);
             notify('success', `Assigned ${res.added} annotator(s) to ${targetProjectName}.`);
-            await onRefreshProjects();
+            await Promise.all([onRefreshProjects(), loadProjectFullDetails(targetProjectId)]);
         } catch (err) {
             notify('error', err.message);
         }
     };
 
     const handleUnassignWorker = async (worker) => {
-        if (!canManageProjects) {
-            notify('error', 'Manage Projects permission is required.');
-            return;
-        }
+        if (!canManageProjects || !targetProjectId) return;
         try {
             const res = await apiRequest(
                 `/projects/${Number(targetProjectId)}/assignments/${Number(worker.id)}`,
@@ -341,7 +519,7 @@ export default function ProjectsArgillaTab({
             );
             setAssignedWorkers(res.assignments || []);
             notify('success', `Removed @${worker.username} from ${targetProjectName}.`);
-            await onRefreshProjects();
+            await Promise.all([onRefreshProjects(), loadProjectFullDetails(targetProjectId)]);
         } catch (err) {
             notify('error', err.message);
         }
@@ -357,10 +535,7 @@ export default function ProjectsArgillaTab({
 
     const handleImportTasks = async (e) => {
         e.preventDefault();
-        if (!canManageProjects) {
-            notify('error', 'Manage Projects permission is required.');
-            return;
-        }
+        if (!canManageProjects || !targetProjectId) return;
         if (!jsonlInput.trim()) {
             notify('error', 'Paste JSONL rows or upload a .jsonl/.txt file first.');
             return;
@@ -384,7 +559,11 @@ export default function ProjectsArgillaTab({
             });
             setJsonlInput('');
             notify('success', `Imported ${res.imported_count} tasks into ${targetProjectName}.`);
-            await Promise.all([onRefreshProjects(), onRefreshOverview()]);
+            await Promise.all([
+                onRefreshProjects(),
+                onRefreshOverview(),
+                loadProjectFullDetails(targetProjectId),
+            ]);
         } catch (err) {
             notify('error', `Import failed: ${err.message}`);
         }
@@ -392,10 +571,7 @@ export default function ProjectsArgillaTab({
 
     const handleCreateSource = async (e) => {
         e.preventDefault();
-        if (!canManageProjects) {
-            notify('error', 'Manage Projects permission is required.');
-            return;
-        }
+        if (!canManageProjects || !targetProjectId) return;
         try {
             const res = await apiRequest(`/projects/${Number(targetProjectId)}/sources`, {
                 method: 'POST',
@@ -420,10 +596,7 @@ export default function ProjectsArgillaTab({
     };
 
     const handleSyncSource = async (sourceId) => {
-        if (!canManageProjects) {
-            notify('error', 'Manage Projects permission is required.');
-            return;
-        }
+        if (!canManageProjects) return;
         setSyncingSourceId(sourceId);
         try {
             const res = await apiRequest(`/sources/${Number(sourceId)}/sync`, {
@@ -447,10 +620,7 @@ export default function ProjectsArgillaTab({
     };
 
     const requestDeleteSource = (src) => {
-        if (!canManageProjects) {
-            notify('error', 'Manage Projects permission is required.');
-            return;
-        }
+        if (!canManageProjects) return;
         setConfirmState({
             open: true,
             title: `Delete Source "${src.name}"?`,
@@ -997,15 +1167,27 @@ export default function ProjectsArgillaTab({
                 </div>
             )}
 
-            {/* Main Projects Directory */}
+            {/* Main Projects Directory (Expandable project rows with full details) */}
             <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div>
-                        <h2 className="text-base font-medium text-white">
-                            Projects ({projects.length})
-                        </h2>
+                    <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <h2 className="text-base font-medium text-white">
+                                Projects ({projects.length})
+                            </h2>
+                            {totalPendingAdjudications > 0 && (
+                                <button
+                                    type="button"
+                                    onClick={() => onOpenAdjudicationPage?.('all')}
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 cursor-pointer transition"
+                                >
+                                    <Bell className="w-3 h-3" />
+                                    <span>{totalPendingAdjudications} adjudication pending</span>
+                                </button>
+                            )}
+                        </div>
                         <p className="text-[11px] text-[#8e92a4]">
-                            Active selection: <strong className="text-white">{selectedProject?.name || 'None'}</strong>
+                            Click any project row to expand full specifications, labels, guidelines, sources, and annotators
                         </p>
                     </div>
 
@@ -1023,84 +1205,330 @@ export default function ProjectsArgillaTab({
 
                 <div className="space-y-2.5">
                     {projects.map((p) => {
-                        const isSelected = Number(selectedProject?.id) === Number(p.id);
+                        const pid = Number(p.id);
+                        const pendingCount = Number(adjudicationCountsByProject[pid] || 0);
+                        const isExpanded = Number(expandedProjectId) === pid;
+                        const isExporting = Number(exportingProjectId) === pid;
+                        const { canExport, reason: exportLockReason } = getProjectExportReadiness(p);
+                        const isExportDisabled = isExporting || !canExport;
+                        const detail = detailsByProjectId[pid] || {
+                            assignments: [],
+                            sources: [],
+                            stats: [],
+                        };
+                        const isLoadingDetail = Number(loadingDetailsId) === pid;
+                        const labelsList = Array.isArray(p.labels) ? p.labels : [];
+
                         return (
                             <div
                                 key={p.id}
-                                onClick={() => setProjectId(p.id)}
-                                className={`rounded-2xl p-4 text-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3 cursor-pointer border transition ${isSelected
-                                    ? 'bg-[#22273a] border-blue-500/50 text-white'
-                                    : 'bg-[#1e212e] hover:bg-[#232736] border-transparent text-[#c5c9d6]'
-                                    }`}
+                                className={`rounded-2xl p-4 text-xs space-y-3 border transition ${isExpanded
+                                    ? 'border-blue-500/35 bg-[#1e212e]'
+                                    : 'border-white/[0.06] bg-[#1e212e] hover:bg-[#222636]'
+                                    } text-[#c5c9d6]`}
                             >
-                                <div className="min-w-0 space-y-1">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                        <span className="text-sm font-semibold text-white truncate">
-                                            {p.name}
-                                        </span>
-                                        {isSelected && (
-                                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-blue-500/20 text-blue-300 border border-blue-500/30">
-                                                Selected
+                                <div
+                                    role="button"
+                                    tabIndex={0}
+                                    aria-expanded={isExpanded}
+                                    onClick={() => handleToggleProjectRow(p)}
+                                    onKeyDown={(e) => {
+                                        if (e.key === 'Enter' || e.key === ' ') {
+                                            e.preventDefault();
+                                            handleToggleProjectRow(p);
+                                        }
+                                    }}
+                                    className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 cursor-pointer select-none"
+                                >
+                                    <div className="min-w-0 space-y-1">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            {isExpanded ? (
+                                                <ChevronUp className="w-4 h-4 text-blue-300 shrink-0" />
+                                            ) : (
+                                                <ChevronDown className="w-4 h-4 text-[#8e92a4] shrink-0" />
+                                            )}
+                                            <span className="text-sm font-semibold text-white truncate">
+                                                {p.name}
                                             </span>
-                                        )}
-                                        <span className="text-emerald-400 font-semibold font-mono">
-                                            ₹{p.rate_per_task_inr}/task
-                                        </span>
+                                            {pendingCount > 0 && (
+                                                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                                                    {pendingCount} to adjudicate
+                                                </span>
+                                            )}
+                                            <span className="text-emerald-400 font-semibold font-mono">
+                                                ₹{p.rate_per_task_inr}/task
+                                            </span>
+                                        </div>
+                                        <div className="text-[11px] text-[#8e92a4] pl-6">
+                                            Client: <span className="text-[#c5c9d6]">{p.client_name || '—'}</span> ·{' '}
+                                            <span className="font-mono">{p.task_type || 'classification'}</span> ·{' '}
+                                            {p.open_tasks ?? 0}/{p.total_tasks ?? 0} open ·{' '}
+                                            {p.assigned_workers ?? 0} annotators
+                                        </div>
                                     </div>
-                                    <div className="text-[11px] text-[#8e92a4]">
-                                        Client: <span className="text-[#c5c9d6]">{p.client_name || '—'}</span> ·{' '}
-                                        <span className="font-mono">{p.task_type || 'classification'}</span> ·{' '}
-                                        {p.open_tasks ?? 0}/{p.total_tasks ?? 0} open ·{' '}
-                                        {p.assigned_workers ?? 0} annotators
+
+                                    <div
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="flex flex-wrap items-center gap-1.5 shrink-0"
+                                    >
+                                        <button
+                                            type="button"
+                                            disabled={isExportDisabled}
+                                            title={canExport ? `Export annotations for ${p.name}` : exportLockReason}
+                                            onClick={() => handleExportProject(p)}
+                                            className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-[11px] font-medium transition ${canExport
+                                                ? 'bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-300 cursor-pointer'
+                                                : 'bg-[#252836]/60 border border-white/[0.06] text-[#8e92a4] opacity-55 cursor-not-allowed'
+                                                }`}
+                                        >
+                                            <Download className={`w-3.5 h-3.5 ${isExporting ? 'animate-pulse' : ''}`} />
+                                            <span>{isExporting ? 'Exporting...' : 'Export'}</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => openProjectPopup(p, 'assign')}
+                                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#252836] hover:bg-[#313547] text-[11px] font-medium text-blue-200 cursor-pointer transition"
+                                        >
+                                            <Users className="w-3.5 h-3.5" />
+                                            <span>Assign Annotators</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => openProjectPopup(p, 'import')}
+                                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#252836] hover:bg-[#313547] text-[11px] font-medium text-emerald-300 cursor-pointer transition"
+                                        >
+                                            <Upload className="w-3.5 h-3.5" />
+                                            <span>Import Data</span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => openProjectPopup(p, 'sources')}
+                                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#252836] hover:bg-[#313547] text-[11px] font-medium text-purple-200 cursor-pointer transition"
+                                        >
+                                            <Database className="w-3.5 h-3.5" />
+                                            <span>Data Sources</span>
+                                        </button>
+                                        {canManageProjects && (
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => openEditProjectModal(p)}
+                                                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#252836] hover:bg-[#313547] text-[11px] font-medium text-white cursor-pointer transition"
+                                                >
+                                                    <Pencil className="w-3 h-3 text-blue-300" />
+                                                    <span>Edit</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    title="Delete project"
+                                                    onClick={() => requestDeleteProject(p)}
+                                                    className="p-1.5 rounded-xl text-[#8e92a4] hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer transition"
+                                                >
+                                                    <Trash2 className="w-3.5 h-3.5" />
+                                                </button>
+                                            </>
+                                        )}
                                     </div>
                                 </div>
 
-                                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                                    <button
-                                        type="button"
-                                        onClick={(e) => openProjectPopup(e, p, 'assign')}
-                                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#252836] hover:bg-[#313547] text-[11px] font-medium text-blue-200 cursor-pointer transition"
-                                    >
-                                        <Users className="w-3.5 h-3.5" />
-                                        <span>Assign Annotators</span>
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={(e) => openProjectPopup(e, p, 'import')}
-                                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#252836] hover:bg-[#313547] text-[11px] font-medium text-emerald-300 cursor-pointer transition"
-                                    >
-                                        <Upload className="w-3.5 h-3.5" />
-                                        <span>Import Data</span>
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={(e) => openProjectPopup(e, p, 'sources')}
-                                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#252836] hover:bg-[#313547] text-[11px] font-medium text-purple-200 cursor-pointer transition"
-                                    >
-                                        <Database className="w-3.5 h-3.5" />
-                                        <span>Data Sources</span>
-                                    </button>
-                                    {canManageProjects && (
-                                        <>
-                                            <button
-                                                type="button"
-                                                onClick={(e) => openEditProjectModal(e, p)}
-                                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#252836] hover:bg-[#313547] text-[11px] font-medium text-white cursor-pointer transition"
-                                            >
-                                                <Pencil className="w-3 h-3 text-blue-300" />
-                                                <span>Edit</span>
-                                            </button>
-                                            <button
-                                                type="button"
-                                                title="Delete project"
-                                                onClick={(e) => requestDeleteProject(e, p)}
-                                                className="p-1.5 rounded-xl text-[#8e92a4] hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer transition"
-                                            >
-                                                <Trash2 className="w-3.5 h-3.5" />
-                                            </button>
-                                        </>
-                                    )}
-                                </div>
+                                {isExpanded && (
+                                    <div className="pt-3 border-t border-white/[0.08] bg-[#12141c] rounded-2xl p-4 space-y-4 text-[11px]">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <span className="font-semibold text-white">
+                                                Project #{p.id} — Full Specifications &amp; Operations
+                                            </span>
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                {!canExport && (
+                                                    <span className="text-[10px] font-mono text-amber-300/90">
+                                                        Locked: {exportLockReason}
+                                                    </span>
+                                                )}
+                                                <button
+                                                    type="button"
+                                                    disabled={isExportDisabled}
+                                                    title={canExport ? 'Export all annotations as JSONL' : exportLockReason}
+                                                    onClick={() => handleExportProject(p, { approvedOnly: false })}
+                                                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-xl border text-[11px] font-medium transition ${canExport
+                                                        ? 'bg-emerald-600/20 hover:bg-emerald-600/30 border-emerald-500/30 text-emerald-300 cursor-pointer'
+                                                        : 'bg-[#1e212e] border-white/[0.06] text-[#8e92a4] opacity-55 cursor-not-allowed'
+                                                        }`}
+                                                >
+                                                    <Download className="w-3 h-3" />
+                                                    <span>{isExporting ? 'Exporting...' : 'Export All (.jsonl)'}</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    disabled={isExportDisabled}
+                                                    title={canExport ? 'Export approved annotations as JSONL' : exportLockReason}
+                                                    onClick={() => handleExportProject(p, { approvedOnly: true })}
+                                                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-xl border text-[11px] font-medium transition ${canExport
+                                                        ? 'bg-blue-600/20 hover:bg-blue-600/30 border-blue-500/30 text-blue-300 cursor-pointer'
+                                                        : 'bg-[#1e212e] border-white/[0.06] text-[#8e92a4] opacity-55 cursor-not-allowed'
+                                                        }`}
+                                                >
+                                                    <Download className="w-3 h-3" />
+                                                    <span>Export Approved (.jsonl)</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => loadProjectFullDetails(pid)}
+                                                    disabled={isLoadingDetail}
+                                                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-[#1e212e] hover:bg-[#2a2e42] text-white font-medium cursor-pointer"
+                                                >
+                                                    <RefreshCw
+                                                        className={`w-3 h-3 ${isLoadingDetail ? 'animate-spin' : ''}`}
+                                                    />
+                                                    <span>{isLoadingDetail ? 'Refreshing...' : 'Refresh Details'}</span>
+                                                </button>
+                                            </div>
+                                        </div>
+
+                                        {/* Core Configuration & Metrics Grid */}
+                                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 font-mono">
+                                            <div className="bg-[#181b26] border border-white/[0.06] rounded-xl p-2.5">
+                                                <div className="text-[10px] text-[#8e92a4]">Client</div>
+                                                <div className="text-white font-semibold truncate mt-0.5">
+                                                    {p.client_name || '—'}
+                                                </div>
+                                            </div>
+                                            <div className="bg-[#181b26] border border-white/[0.06] rounded-xl p-2.5">
+                                                <div className="text-[10px] text-[#8e92a4]">Task Type</div>
+                                                <div className="text-blue-300 font-semibold mt-0.5">
+                                                    {p.task_type || 'classification'}
+                                                </div>
+                                            </div>
+                                            <div className="bg-[#181b26] border border-white/[0.06] rounded-xl p-2.5">
+                                                <div className="text-[10px] text-[#8e92a4]">Rate / Task</div>
+                                                <div className="text-emerald-400 font-semibold mt-0.5">
+                                                    ₹{Number(p.rate_per_task_inr || 0).toFixed(2)}
+                                                </div>
+                                            </div>
+                                            <div className="bg-[#181b26] border border-white/[0.06] rounded-xl p-2.5">
+                                                <div className="text-[10px] text-[#8e92a4]">Min Golden QA</div>
+                                                <div className="text-white font-semibold mt-0.5">
+                                                    {p.min_golden_accuracy_pct ?? 85}%
+                                                </div>
+                                            </div>
+                                            <div className="bg-[#181b26] border border-white/[0.06] rounded-xl p-2.5">
+                                                <div className="text-[10px] text-[#8e92a4]">Overlap Count</div>
+                                                <div className="text-white font-semibold mt-0.5">
+                                                    {p.overlap_count ?? 2}x
+                                                </div>
+                                            </div>
+                                            <div className="bg-[#181b26] border border-white/[0.06] rounded-xl p-2.5">
+                                                <div className="text-[10px] text-[#8e92a4]">Tasks (Open / Total)</div>
+                                                <div className="text-amber-300 font-semibold mt-0.5">
+                                                    {p.open_tasks ?? 0} / {p.total_tasks ?? 0}
+                                                </div>
+                                            </div>
+                                        </div>
+
+                                        {/* Allowed Labels */}
+                                        <div className="space-y-1.5">
+                                            <div className="text-[#9ea3b8] font-medium inline-flex items-center gap-1.5">
+                                                <Tag className="w-3.5 h-3.5 text-emerald-400" />
+                                                <span>Allowed Labels ({labelsList.length})</span>
+                                            </div>
+                                            <div className="flex flex-wrap gap-1.5">
+                                                {labelsList.length > 0 ? (
+                                                    labelsList.map((lbl) => (
+                                                        <span
+                                                            key={lbl}
+                                                            className="px-2.5 py-1 rounded-lg bg-[#1e212e] border border-white/[0.08] font-mono text-white"
+                                                        >
+                                                            {lbl}
+                                                        </span>
+                                                    ))
+                                                ) : (
+                                                    <span className="text-[#8e92a4]">No labels configured</span>
+                                                )}
+                                            </div>
+                                        </div>
+
+                                        {/* Annotator Guidelines */}
+                                        <div className="space-y-1.5">
+                                            <div className="text-[#9ea3b8] font-medium inline-flex items-center gap-1.5">
+                                                <FileText className="w-3.5 h-3.5 text-blue-300" />
+                                                <span>Annotator Guidelines</span>
+                                            </div>
+                                            <div className="bg-[#181b26] border border-white/[0.06] rounded-xl p-3 text-[#d6d9e4] whitespace-pre-wrap leading-relaxed">
+                                                {p.guidelines_md || 'No project-specific guidelines set.'}
+                                            </div>
+                                        </div>
+
+                                        {/* Assigned Annotators & Connected Sources */}
+                                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                                            <div className="bg-[#181b26] border border-white/[0.06] rounded-xl p-3 space-y-2">
+                                                <div className="flex items-center justify-between">
+                                                    <span className="font-semibold text-white inline-flex items-center gap-1.5">
+                                                        <Users className="w-3.5 h-3.5 text-blue-300" />
+                                                        Assigned Annotators ({detail.assignments.length})
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => openProjectPopup(p, 'assign')}
+                                                        className="text-[10px] text-blue-300 hover:underline cursor-pointer"
+                                                    >
+                                                        Manage
+                                                    </button>
+                                                </div>
+                                                {detail.assignments.length > 0 ? (
+                                                    <div className="flex flex-wrap gap-1.5">
+                                                        {detail.assignments.map((w) => (
+                                                            <span
+                                                                key={w.id}
+                                                                className="px-2.5 py-1 rounded-full bg-[#12141c] border border-white/[0.07] text-[#d6d9e4] font-mono text-[10px]"
+                                                            >
+                                                                {w.full_name} (@{w.username})
+                                                            </span>
+                                                        ))}
+                                                    </div>
+                                                ) : (
+                                                    <div className="text-[#8e92a4]">
+                                                        No annotators assigned to this project yet.
+                                                    </div>
+                                                )}
+                                            </div>
+
+                                            <div className="bg-[#181b26] border border-white/[0.06] rounded-xl p-3 space-y-2">
+                                                <div className="flex items-center justify-between">
+                                                    <span className="font-semibold text-white inline-flex items-center gap-1.5">
+                                                        <Database className="w-3.5 h-3.5 text-purple-300" />
+                                                        Connected Data Sources ({detail.sources.length})
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => openProjectPopup(p, 'sources')}
+                                                        className="text-[10px] text-purple-300 hover:underline cursor-pointer"
+                                                    >
+                                                        Manage
+                                                    </button>
+                                                </div>
+                                                {detail.sources.length > 0 ? (
+                                                    <div className="space-y-1.5">
+                                                        {detail.sources.map((src) => (
+                                                            <div
+                                                                key={src.id}
+                                                                className="bg-[#12141c] border border-white/[0.06] rounded-lg px-2.5 py-1.5 flex items-center justify-between gap-2 font-mono text-[10px]"
+                                                            >
+                                                                <span className="text-white truncate">
+                                                                    {src.name} ({src.provider})
+                                                                </span>
+                                                                <span className="text-emerald-300 shrink-0">
+                                                                    {src.total_rows_imported ?? 0} rows
+                                                                </span>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                ) : (
+                                                    <div className="text-[#8e92a4]">
+                                                        No external data sources linked yet.
+                                                    </div>
+                                                )}
+                                            </div>
+                                        </div>
+                                    </div>
+                                )}
                             </div>
                         );
                     })}

@@ -1,5 +1,5 @@
-import { useCallback, useMemo, useState } from 'react';
-import { Lock, Shield, Trash2, UserPlus } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Download, Lock, Shield, Trash2, UserPlus } from 'lucide-react';
 import { apiRequest } from '../api/client';
 import ConfirmModal from './ConfirmModal';
 
@@ -48,7 +48,9 @@ function formatAuditSummary(eventType, detailsObj) {
     }
     const entries = Object.entries(detailsObj);
     if (!entries.length) return 'Recorded operational event';
-    return entries.map(([k, v]) => `${k.replace(/_/g, ' ')}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`).join(' · ');
+    return entries
+        .map(([k, v]) => `${k.replace(/_/g, ' ')}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+        .join(' · ');
 }
 
 function formatTimestamp(isoString) {
@@ -61,17 +63,55 @@ function formatTimestamp(isoString) {
 export default function OperationsTab({
     currentUser,
     projectId,
+    projects: propProjects,
     panelUsers,
     onRefreshPanelUsers,
     exportResult,
     backupResult,
     auditLogs,
-    onExport,
     onBackup,
     notify,
 }) {
     const isOwner = currentUser?.role === 'owner';
-    const canExportOrBackup = isOwner || Boolean(currentUser?.permissions?.export_and_backup);
+    const canBackup = isOwner || Boolean(currentUser?.permissions?.export_and_backup);
+
+    const [fetchedProjects, setFetchedProjects] = useState([]);
+    const availableProjects = useMemo(
+        () => (Array.isArray(propProjects) && propProjects.length > 0 ? propProjects : fetchedProjects),
+        [propProjects, fetchedProjects]
+    );
+
+    const [exportProjectId, setExportProjectId] = useState(() =>
+        projectId ? String(projectId) : ''
+    );
+    const [exportingMode, setExportingMode] = useState(null); // 'all' | 'approved' | null
+    const [localExportResult, setLocalExportResult] = useState(null);
+
+    useEffect(() => {
+        if (Array.isArray(propProjects) && propProjects.length > 0) return;
+        apiRequest('/projects')
+            .then((res) => {
+                if (Array.isArray(res?.projects)) {
+                    setFetchedProjects(res.projects);
+                }
+            })
+            .catch(() => { });
+    }, [propProjects]);
+
+    useEffect(() => {
+        if (availableProjects.length === 0) return;
+        setExportProjectId((prev) => {
+            if (prev && availableProjects.some((p) => String(p.id) === String(prev))) {
+                return prev;
+            }
+            if (projectId && availableProjects.some((p) => String(p.id) === String(projectId))) {
+                return String(projectId);
+            }
+            return String(availableProjects[0].id);
+        });
+    }, [availableProjects, projectId]);
+
+    const activeExportResult = localExportResult || exportResult;
 
     const [newUserForm, setNewUserForm] = useState({
         username: '',
@@ -100,6 +140,76 @@ export default function OperationsTab({
         () => (panelUsers || []).filter((u) => (u.role || '').toLowerCase() !== 'annotator'),
         [panelUsers]
     );
+
+    const handleOperationsExport = async ({ approvedOnly = false } = {}) => {
+        if (!isOwner) {
+            notify('error', 'Owner access is required to export deliverables.');
+            return;
+        }
+        const pid = Number(exportProjectId);
+        if (!pid) {
+            notify('error', 'Select a project to export first.');
+            return;
+        }
+
+        const proj = availableProjects.find((p) => Number(p.id) === pid);
+        const modeKey = approvedOnly ? 'approved' : 'all';
+        setExportingMode(modeKey);
+
+        try {
+            const res = await apiRequest(`/projects/${pid}/export`, {
+                params: {
+                    format: 'json',
+                    approved_only: approvedOnly ? 'true' : 'false',
+                },
+            });
+            const items = Array.isArray(res?.items) ? res.items : [];
+            if (items.length === 0) {
+                notify(
+                    'error',
+                    approvedOnly
+                        ? `No approved annotations found for ${proj?.name || `Project #${pid}`}.`
+                        : `No submitted annotations found for ${proj?.name || `Project #${pid}`}.`
+                );
+                return;
+            }
+
+            const jsonlBody = items.map((row) => JSON.stringify(row)).join('\n');
+            const blob = new Blob([jsonlBody], {
+                type: 'application/x-ndjson;charset=utf-8;',
+            });
+            const url = URL.createObjectURL(blob);
+            const slug = (proj?.name || `project_${pid}`)
+                .toLowerCase()
+                .replace(/[^a-z0-9]+/g, '_')
+                .replace(/^_|_$/g, '');
+            const suffix = approvedOnly ? 'approved' : 'all_unfiltered';
+            const filename = `${slug || `project_${pid}`}_${suffix}.jsonl`;
+
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+
+            setLocalExportResult({
+                project_name: proj?.name || `Project #${pid}`,
+                mode_label: approvedOnly ? 'Approved Only' : 'All (No Adjudication Check)',
+                exported_count: items.length,
+                file_path: filename,
+            });
+            notify(
+                'success',
+                `Exported ${items.length} ${approvedOnly ? 'approved ' : ''}row(s) from ${proj?.name || `Project #${pid}`}.`
+            );
+        } catch (err) {
+            notify('error', err.message || 'Export failed.');
+        } finally {
+            setExportingMode(null);
+        }
+    };
 
     const handleCreateUser = async (e) => {
         e.preventDefault();
@@ -369,47 +479,119 @@ export default function OperationsTab({
                     </div>
                 )}
 
-                {/* Export & Backup Cards (Guarded by export_and_backup permission) */}
+                {/* Export & Backup Cards */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5">
-                    <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3">
+                    <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                             <h2 className="text-base font-medium text-white">
-                                Deliverable Export (Project #{projectId})
+                                Deliverable Export
                             </h2>
-                            {canExportOrBackup ? (
-                                <button
-                                    type="button"
-                                    onClick={onExport}
-                                    className="bg-[#2563eb] hover:bg-blue-500 text-white font-semibold px-4 py-1.5 rounded-full text-xs cursor-pointer"
-                                >
-                                    Export JSONL
-                                </button>
-                            ) : (
+                            {!isOwner && (
                                 <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 bg-amber-500/10 px-3 py-1 rounded-full">
-                                    <Lock className="w-3 h-3" /> Owner / Export Perm Required
+                                    <Lock className="w-3 h-3" /> Owner Only
                                 </span>
                             )}
                         </div>
-                        {exportResult && (
+
+                        {isOwner ? (
+                            <div className="space-y-3">
+                                <div className="space-y-1">
+                                    <label
+                                        htmlFor="ops-export-project-select"
+                                        className="text-[11px] text-[#8e92a4]"
+                                    >
+                                        Select Project to Export
+                                    </label>
+                                    <select
+                                        id="ops-export-project-select"
+                                        value={exportProjectId}
+                                        onChange={(e) => setExportProjectId(e.target.value)}
+                                        disabled={availableProjects.length === 0}
+                                        className="w-full bg-[#0e1016] border border-white/[0.08] rounded-xl px-3.5 py-2 text-xs text-white"
+                                    >
+                                        {availableProjects.length === 0 ? (
+                                            <option value="">No projects available</option>
+                                        ) : (
+                                            availableProjects.map((p) => (
+                                                <option key={p.id} value={String(p.id)}>
+                                                    #{p.id} · {p.name} ({p.task_type || 'classification'})
+                                                </option>
+                                            ))
+                                        )}
+                                    </select>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <button
+                                        type="button"
+                                        disabled={!exportProjectId || exportingMode !== null}
+                                        onClick={() => handleOperationsExport({ approvedOnly: false })}
+                                        className="inline-flex items-center gap-1.5 bg-[#2563eb] hover:bg-blue-500 disabled:opacity-50 text-white font-semibold px-3.5 py-2 rounded-xl text-xs cursor-pointer transition"
+                                    >
+                                        <Download className="w-3.5 h-3.5" />
+                                        <span>
+                                            {exportingMode === 'all'
+                                                ? 'Exporting...'
+                                                : 'Export All (No Adjudication Check)'}
+                                        </span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={!exportProjectId || exportingMode !== null}
+                                        onClick={() => handleOperationsExport({ approvedOnly: true })}
+                                        className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold px-3.5 py-2 rounded-xl text-xs cursor-pointer transition"
+                                    >
+                                        <Download className="w-3.5 h-3.5" />
+                                        <span>
+                                            {exportingMode === 'approved' ? 'Exporting...' : 'Export Approved'}
+                                        </span>
+                                    </button>
+                                </div>
+                            </div>
+                        ) : (
+                            <p className="text-xs text-[#8e92a4]">
+                                Direct deliverable exports are restricted to Owner accounts.
+                            </p>
+                        )}
+
+                        {activeExportResult && (
                             <div className="bg-[#0e1016] border border-white/[0.06] rounded-2xl p-3.5 text-xs space-y-1.5">
+                                {activeExportResult.project_name && (
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[#8e92a4]">Project</span>
+                                        <span className="font-medium text-white truncate">
+                                            {activeExportResult.project_name}
+                                        </span>
+                                    </div>
+                                )}
+                                {activeExportResult.mode_label && (
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="text-[#8e92a4]">Mode</span>
+                                        <span className="font-mono text-[11px] text-blue-300">
+                                            {activeExportResult.mode_label}
+                                        </span>
+                                    </div>
+                                )}
                                 <div className="flex items-center justify-between">
                                     <span className="text-[#8e92a4]">Exported Rows</span>
-                                    <span className="font-semibold text-emerald-400">{exportResult.exported_count}</span>
+                                    <span className="font-semibold text-emerald-400">
+                                        {activeExportResult.exported_count}
+                                    </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-2">
                                     <span className="text-[#8e92a4] shrink-0">File</span>
                                     <span className="font-mono text-[11px] text-[#c5c9d6] truncate">
-                                        {exportResult.file_path}
+                                        {activeExportResult.file_path}
                                     </span>
                                 </div>
                             </div>
                         )}
                     </div>
 
-                    <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3">
+                    <div className="bg-[#161821] border border-white/[0.06] rounded-[24px] sm:rounded-[26px] p-4 sm:p-5 space-y-3 h-fit">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                             <h2 className="text-base font-medium text-white">SQLite Backup Snapshot</h2>
-                            {canExportOrBackup ? (
+                            {canBackup ? (
                                 <button
                                     type="button"
                                     onClick={onBackup}

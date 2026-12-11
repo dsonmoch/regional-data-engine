@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import re
 import time
+import smtplib
+from email.message import EmailMessage
 from typing import Any
 
 from dotenv import load_dotenv
@@ -66,6 +68,46 @@ class CreateUserRequest(BaseModel):
     ifsc_code: str = ""
     nda_signed: bool = False
     kyc_verified: bool = False
+
+class SignupRequest(BaseModel):
+    full_name: str
+    username: str
+    email: str
+    phone: str = ""
+    password: str = Field(min_length=6)
+
+
+class StudioLoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class TestAnswerItem(BaseModel):
+    question_id: int
+    selected_option: str
+    justification: str = ""
+
+
+
+
+class TestSubmitRequest(BaseModel):
+    answers: list[TestAnswerItem]
+
+
+class WorkerOnboardingRequest(BaseModel):
+    guidelines_accepted: bool
+    nda_signed: bool
+    nda_version: str = Field(default="v1.0-2026", min_length=1)
+    nda_signature_name: str = Field(..., min_length=2)
+    full_name: str = Field(..., min_length=1)
+    phone: str = Field(..., min_length=6)
+    upi_id: str = Field(..., min_length=3)
+    bank_account_number: str = Field(..., min_length=4)
+    bank_account_last4: str = ""
+    ifsc_code: str = Field(..., min_length=4)
+    bank_branch: str = Field(..., min_length=1)
+    kyc_pan_or_id: str = Field(..., min_length=4)
+    kyc_address: str = Field(..., min_length=4)
 
 
 class UpdateUserPermissionsRequest(BaseModel):
@@ -173,8 +215,10 @@ class WorkerProfileUpdateRequest(BaseModel):
     full_name: str = Field(..., min_length=1)
     phone: str = ""
     upi_id: str = ""
+    bank_account_number: str = ""
     bank_account_last4: str = ""
     ifsc_code: str = ""
+    bank_branch: str = ""
 
 
 class ChangePasswordRequest(BaseModel):
@@ -201,6 +245,32 @@ class DeliverableRecord(BaseModel):
             raise ValueError("Label cannot be empty or whitespace")
         return trimmed
 
+
+def _send_selection_email(to_email: str, full_name: str, username: str) -> bool:
+    host = os.getenv("SMTP_HOST", "").strip()
+    user = os.getenv("SMTP_USER", "").strip()
+    password = os.getenv("SMTP_PASSWORD", "").strip()
+    port = int(os.getenv("SMTP_PORT", "587"))
+    sender = os.getenv("SMTP_FROM", user or "noreply@example.com").strip()
+
+    if not host or not to_email:
+        return False
+
+    msg = EmailMessage()
+    msg["Subject"] = "You have been selected as an Annotator!"
+    msg["From"] = sender
+    msg["To"] = to_email
+    msg.set_content(
+        f"Hi {full_name},\n\n"
+        f"Your qualification test has been reviewed and approved. Your annotator account (@{username}) is now active.\n"
+        f"Sign in to Annotator Studio to review the guidelines, sign the NDA, and complete your KYC details.\n"
+    )
+    with smtplib.SMTP(host, port, timeout=15) as server:
+        server.starttls()
+        if user and password:
+            server.login(user, password)
+        server.send_message(msg)
+    return True
 
 # -------------------- Token & Auth Dependencies --------------------
 def _b64url_encode(raw: bytes) -> str:
@@ -1097,6 +1167,267 @@ def get_servers_status(_staff: dict[str, Any] = Depends(require_staff)) -> dict[
 
 
 # -------------------- Annotator Studio Routes (/worker/*) --------------------
+def create_scoped_token(
+    *, subject: str, scope: str, app_id: int, ttl_seconds: int = 3600
+) -> str:
+    payload = {
+        "sub": subject,
+        "scope": scope,
+        "app_id": int(app_id),
+        "exp": int(time.time()) + int(ttl_seconds),
+    }
+    b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    sig = hmac.new(AUTH_SECRET.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def require_applicant_test_token(
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Missing applicant test token")
+    raw_token = authorization.split(" ", 1)[1].strip()
+    try:
+        b64, sig = raw_token.split(".", 1)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail="Malformed applicant test token") from exc
+
+    expected_sig = hmac.new(
+        AUTH_SECRET.encode("utf-8"), b64.encode("ascii"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        raise HTTPException(status_code=401, detail="Invalid applicant test token signature")
+
+    try:
+        payload = json.loads(_b64url_decode(b64).decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=401, detail="Invalid applicant test token payload") from exc
+
+    if int(payload.get("exp", 0)) < int(time.time()):
+        raise HTTPException(status_code=401, detail="Applicant test token expired")
+    if payload.get("scope") != "applicant_test" or not payload.get("app_id"):
+        raise HTTPException(status_code=401, detail="Invalid applicant test token scope")
+    return payload
+
+
+# -------------------- Annotator Studio & Signup Routes --------------------
+@app.get("/auth/signup/test-questions")
+def get_signup_test_questions() -> dict[str, Any]:
+    return {"questions": repo.list_test_questions(include_answers=False)}
+
+@app.post("/auth/signup")
+def signup_annotator(req: SignupRequest) -> dict[str, Any]:
+    try:
+        app_row = repo.register_applicant(
+            full_name=req.full_name,
+            username=req.username,
+            email=req.email,
+            phone=req.phone,
+            password=req.password,
+        )
+        repo.log_audit(
+            "annotator_signup",
+            app_row["username"],
+            {"application_id": app_row["id"]},
+        )
+        test_token = create_scoped_token(
+            subject=app_row["username"], scope="applicant_test", app_id=int(app_row["id"])
+        )
+        return {
+            "state": "test_pending",
+            "applicant": app_row,
+            "test_token": test_token,
+            "questions": repo.list_test_questions(include_answers=False),
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/auth/signup/test-submit")
+def submit_signup_test(
+    req: TestSubmitRequest,
+    applicant_ctx: dict[str, Any] = Depends(require_applicant_test_token),
+) -> dict[str, Any]:
+    try:
+        graded = repo.submit_qualification_test(
+            application_id=int(applicant_ctx["app_id"]),
+            answers=[a.model_dump() for a in req.answers],
+        )
+        repo.log_audit(
+            "qualification_test_submitted",
+            graded["username"],
+            {
+                "application_id": graded["id"],
+                "score_pct": graded["test_score_pct"],
+                "passed": graded["test_passed"],
+            },
+        )
+        return {
+            "state": "awaiting_review",
+            "message": "You will be mailed when you are selected as an annotator.",
+            "applicant": graded,
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/auth/studio-login")
+def studio_login(req: StudioLoginRequest) -> dict[str, Any]:
+    clean_user = req.username.strip().lower()
+    user_with_hash = repo.get_user_by_username(clean_user, include_hash=True)
+    if user_with_hash:
+        if not user_with_hash.get("active"):
+            raise HTTPException(status_code=403, detail="Account is inactive.")
+        if not verify_password(req.password, user_with_hash["password_hash"]):
+            raise HTTPException(status_code=401, detail="Invalid credentials.")
+        clean_user_obj = repo.get_user_by_id(int(user_with_hash["id"]))
+        assert clean_user_obj is not None
+        if clean_user_obj.get("role") != "annotator":
+            raise HTTPException(
+                status_code=403,
+                detail="This login screen is for Annotator Studio accounts only.",
+            )
+        token = create_session_token(clean_user_obj["username"], clean_user_obj["role"])
+        repo.log_audit(
+            event_type="user_login",
+            actor=clean_user_obj["username"],
+            details={"role": clean_user_obj["role"], "portal": "studio"},
+        )
+        return {
+            "state": "registered",
+            "token": token,
+            "access_token": token,
+            "user": clean_user_obj,
+        }
+
+    app_with_hash = repo.get_application_by_username(clean_user, include_hash=True)
+    if not app_with_hash or not verify_password(req.password, app_with_hash["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    public_app = repo.get_application(int(app_with_hash["id"]))
+    if app_with_hash["status"] == "test_pending":
+        test_token = create_scoped_token(
+            subject=app_with_hash["username"],
+            scope="applicant_test",
+            app_id=int(app_with_hash["id"]),
+        )
+        return {
+            "state": "test_pending",
+            "applicant": public_app,
+            "test_token": test_token,
+            "questions": repo.list_test_questions(include_answers=False),
+        }
+
+    if app_with_hash["status"] == "rejected":
+        raise HTTPException(
+            status_code=403, detail="Your annotator application was not selected."
+        )
+
+    return {
+        "state": "awaiting_review",
+        "message": "You will be mailed when you are selected as an annotator.",
+        "applicant": public_app,
+    }
+
+
+@app.get("/admin/signups")
+def admin_list_signups(
+    _user: dict[str, Any] = Depends(require_permission("manage_annotators")),
+) -> dict[str, Any]:
+    return {"applications": repo.list_applications()}
+
+
+@app.post("/admin/signups/{application_id}/approve")
+def admin_approve_signup(
+    application_id: int,
+    current_user: dict[str, Any] = Depends(require_permission("manage_annotators")),
+) -> dict[str, Any]:
+    try:
+        result = repo.approve_application(
+            application_id, reviewed_by=current_user["username"]
+        )
+        emailed = _send_selection_email(
+            to_email=result["user"].get("email", ""),
+            full_name=result["user"]["full_name"],
+            username=result["user"]["username"],
+        )
+        repo.log_audit(
+            "annotator_signup_approved",
+            current_user["username"],
+            {
+                "application_id": application_id,
+                "username": result["user"]["username"],
+                "emailed": emailed,
+            },
+        )
+        return {**result, "email_sent": emailed}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/admin/signups/{application_id}/reject")
+def admin_reject_signup(
+    application_id: int,
+    current_user: dict[str, Any] = Depends(require_permission("manage_annotators")),
+) -> dict[str, Any]:
+    try:
+        result = repo.reject_application(
+            application_id, reviewed_by=current_user["username"]
+        )
+        repo.log_audit(
+            "annotator_signup_rejected",
+            current_user["username"],
+            {"application_id": application_id},
+        )
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/worker/onboarding")
+def worker_onboarding(
+    req: WorkerOnboardingRequest,
+    request: Request,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    forwarded_for = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    client_ip = forwarded_for or (request.client.host if request.client else "")
+    user_agent = request.headers.get("user-agent", "")
+
+    try:
+        updated_user = repo.complete_worker_onboarding(
+            int(current_user["id"]),
+            guidelines_accepted=req.guidelines_accepted,
+            nda_signed=req.nda_signed,
+            nda_version=req.nda_version,
+            nda_signature_name=req.nda_signature_name,
+            nda_ip_address=client_ip,
+            nda_user_agent=user_agent,
+            full_name=req.full_name,
+            phone=req.phone,
+            upi_id=req.upi_id,
+            bank_account_number=req.bank_account_number,
+            ifsc_code=req.ifsc_code,
+            bank_branch=req.bank_branch,
+            kyc_pan_or_id=req.kyc_pan_or_id,
+            kyc_address=req.kyc_address,
+        )
+        repo.log_audit(
+            "annotator_onboarding_completed",
+            updated_user["username"],
+            {
+                "user_id": updated_user["id"],
+                "nda_version": updated_user.get("nda_version"),
+                "nda_accepted_at": updated_user.get("nda_accepted_at"),
+                "nda_signature_name": updated_user.get("nda_signature_name"),
+                "ip_address": client_ip,
+            },
+        )
+        return {"status": "completed", "user": updated_user}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/worker/dashboard")
 def worker_dashboard(worker: dict[str, Any] = Depends(require_worker)) -> dict[str, Any]:
     return repo.get_worker_dashboard(int(worker["id"]))
@@ -1108,7 +1439,9 @@ def worker_next_task(
     worker: dict[str, Any] = Depends(require_worker),
 ) -> dict[str, Any]:
     try:
-        task = repo.claim_next_task(project_id=req.project_id, user_id=int(worker["id"]))
+        task = repo.claim_next_task(
+            project_id=req.project_id, user_id=int(worker["id"])
+        )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     return {"task": task}
@@ -1143,8 +1476,10 @@ def worker_update_profile(
             full_name=req.full_name,
             phone=req.phone,
             upi_id=req.upi_id,
+            bank_account_number=req.bank_account_number,
             bank_account_last4=req.bank_account_last4,
             ifsc_code=req.ifsc_code,
+            bank_branch=req.bank_branch,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1204,6 +1539,7 @@ def admin_ui(request: Request):
 
     return FileResponse(Path(__file__).resolve().parent / "static" / "admin_ui.html")
 
+
 @app.put("/projects/{project_id}")
 def update_project(
     project_id: int,
@@ -1231,3 +1567,204 @@ def update_project(
         details={"project_id": proj["id"], "name": proj["name"]},
     )
     return {"status": "updated", "project": proj}
+
+from fastapi.responses import PlainTextResponse
+import json
+
+
+from fastapi.responses import PlainTextResponse
+
+
+@app.get("/projects/{project_id}/export")
+def export_project_annotations(
+    project_id: int,
+    format: str = "jsonl",
+    approved_only: bool = False,
+    exclude_golden: bool = False,
+    _user: dict[str, Any] = Depends(require_permission("export_and_backup")),
+):
+    proj = repo.get_project(int(project_id))
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    with repo._conn() as conn:
+        ann_cols = {
+            row["name"] if isinstance(row, dict) else row[1]
+            for row in conn.execute("PRAGMA table_info(annotations)").fetchall()
+        }
+        ts_col = next(
+            (c for c in ("created_at", "submitted_at", "updated_at", "timestamp") if c in ann_cols),
+            None,
+        )
+        ts_select = f"a.{ts_col} AS submitted_at" if ts_col else "'' AS submitted_at"
+
+        query = f"""
+            SELECT
+                t.id AS task_id,
+                t.external_ref,
+                t.payload_json,
+                t.is_golden,
+                t.expected_label,
+                t.status AS task_status,
+                a.id AS annotation_id,
+                a.user_id AS annotator_id,
+                u.username AS annotator_username,
+                a.human_label,
+                a.notes,
+                a.time_spent_sec,
+                a.payout_status,
+                {ts_select}
+            FROM tasks t
+            JOIN annotations a ON a.task_id = t.id
+            LEFT JOIN users u ON u.id = a.user_id
+            WHERE t.project_id = ?
+        """
+        params: list[Any] = [int(project_id)]
+        if approved_only:
+            query += " AND LOWER(COALESCE(a.payout_status, '')) IN ('approved', 'paid')"
+        if exclude_golden:
+            query += " AND COALESCE(t.is_golden, 0) = 0"
+        query += " ORDER BY t.id ASC, a.id ASC"
+
+        rows = conn.execute(query, params).fetchall()
+
+    records = []
+    for r in rows:
+        d = dict(r)
+        try:
+            payload = json.loads(d.pop("payload_json", "{}") or "{}")
+        except Exception:
+            payload = {}
+
+        records.append(
+            {
+                "project_id": int(project_id),
+                "project_name": proj["name"],
+                "task_type": proj.get("task_type", "classification"),
+                "task_id": d["task_id"],
+                "external_ref": d.get("external_ref") or "",
+                "annotation_id": d["annotation_id"],
+                "annotator_username": d.get("annotator_username") or "",
+                "label": d["human_label"],
+                "transcript_or_notes": d.get("notes") or "",
+                "payout_status": d.get("payout_status") or "pending",
+                "is_golden": bool(d.get("is_golden")),
+                "expected_label": d.get("expected_label"),
+                "time_spent_sec": d.get("time_spent_sec"),
+                "submitted_at": d.get("submitted_at") or "",
+                "payload": payload,
+            }
+        )
+
+    if format.lower() == "json":
+        return {"project_id": int(project_id), "count": len(records), "items": records}
+
+    jsonl_body = "\n".join(json.dumps(item, ensure_ascii=False) for item in records)
+    filename = f"project_{project_id}_annotations.jsonl"
+    return Response(
+        content=jsonl_body,
+        media_type="application/x-ndjson; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+@app.get("/projects/{project_id}/export")
+def export_project_annotations(
+    project_id: int,
+    format: str = "jsonl",
+    approved_only: bool = False,
+    exclude_golden: bool = False,
+    owner: dict[str, Any] = Depends(require_owner),
+):
+    proj = repo.get_project(int(project_id))
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    with repo._conn() as conn:
+        ann_cols = {
+            row["name"] if isinstance(row, dict) else row[1]
+            for row in conn.execute("PRAGMA table_info(annotations)").fetchall()
+        }
+        ts_col = next(
+            (c for c in ("created_at", "submitted_at", "updated_at", "timestamp") if c in ann_cols),
+            None,
+        )
+        ts_select = f"a.{ts_col} AS submitted_at" if ts_col else "'' AS submitted_at"
+
+        query = f"""
+            SELECT
+                t.id AS task_id,
+                t.external_ref,
+                t.payload_json,
+                t.is_golden,
+                t.expected_label,
+                t.status AS task_status,
+                a.id AS annotation_id,
+                a.user_id AS annotator_id,
+                u.username AS annotator_username,
+                a.human_label,
+                a.notes,
+                a.time_spent_sec,
+                a.payout_status,
+                {ts_select}
+            FROM tasks t
+            JOIN annotations a ON a.task_id = t.id
+            LEFT JOIN users u ON u.id = a.user_id
+            WHERE t.project_id = ?
+        """
+        params: list[Any] = [int(project_id)]
+        if approved_only:
+            query += " AND LOWER(COALESCE(a.payout_status, '')) IN ('approved', 'paid')"
+        if exclude_golden:
+            query += " AND COALESCE(t.is_golden, 0) = 0"
+        query += " ORDER BY t.id ASC, a.id ASC"
+
+        rows = conn.execute(query, params).fetchall()
+
+    records = []
+    for r in rows:
+        d = dict(r)
+        try:
+            payload = json.loads(d.pop("payload_json", "{}") or "{}")
+        except Exception:
+            payload = {}
+
+        records.append(
+            {
+                "project_id": int(project_id),
+                "project_name": proj["name"],
+                "task_type": proj.get("task_type", "classification"),
+                "task_id": d["task_id"],
+                "external_ref": d.get("external_ref") or "",
+                "annotation_id": d["annotation_id"],
+                "annotator_username": d.get("annotator_username") or "",
+                "label": d["human_label"],
+                "transcript_or_notes": d.get("notes") or "",
+                "payout_status": d.get("payout_status") or "pending",
+                "is_golden": bool(d.get("is_golden")),
+                "expected_label": d.get("expected_label"),
+                "time_spent_sec": d.get("time_spent_sec"),
+                "submitted_at": d.get("submitted_at") or "",
+                "payload": payload,
+            }
+        )
+
+    repo.log_audit(
+        event_type="project_annotations_exported",
+        actor=owner["username"],
+        details={
+            "project_id": int(project_id),
+            "mode": "approved_only" if approved_only else "all_without_adjudication_check",
+            "exported_count": len(records),
+        },
+    )
+
+    if format.lower() == "json":
+        return {"project_id": int(project_id), "count": len(records), "items": records}
+
+    jsonl_body = "\n".join(json.dumps(item, ensure_ascii=False) for item in records)
+    filename = f"project_{project_id}_annotations.jsonl"
+    return Response(
+        content=jsonl_body,
+        media_type="application/x-ndjson; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )

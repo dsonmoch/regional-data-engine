@@ -103,6 +103,7 @@ class Repository:
         data["must_change_password"] = bool(data.get("must_change_password", 0))
         data["nda_signed"] = bool(data.get("nda_signed", 0))
         data["kyc_verified"] = bool(data.get("kyc_verified", 0))
+        data["guidelines_accepted"] = bool(data.get("guidelines_accepted", 0))
         data["active"] = bool(data.get("active", 1))
         if not include_hash:
             data.pop("password_hash", None)
@@ -363,26 +364,38 @@ class Repository:
         full_name: str,
         phone: str,
         upi_id: str,
+        bank_account_number: str = "",
         bank_account_last4: str = "",
         ifsc_code: str = "",
+        bank_branch: str = "",
     ) -> dict[str, Any]:
         if not full_name.strip():
             raise ValueError("Full name cannot be empty")
+        clean_acct = "".join(ch for ch in (bank_account_number or "").strip() if ch.isalnum())
+        last4 = clean_acct[-4:] if clean_acct else bank_account_last4.strip()[:4]
         now_iso = _utc_now_iso()
         with self._conn() as conn:
             conn.execute(
                 """
                 UPDATE users
-                SET full_name = ?, phone = ?, upi_id = ?,
-                    bank_account_last4 = ?, ifsc_code = ?, updated_at = ?
+                SET full_name = ?,
+                    phone = ?,
+                    upi_id = ?,
+                    bank_account_number = ?,
+                    bank_account_last4 = ?,
+                    ifsc_code = ?,
+                    bank_branch = ?,
+                    updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     full_name.strip(),
                     phone.strip(),
                     upi_id.strip(),
-                    bank_account_last4.strip()[:4],
+                    clean_acct,
+                    last4,
                     ifsc_code.strip().upper(),
+                    bank_branch.strip(),
                     now_iso,
                     user_id,
                 ),
@@ -1571,5 +1584,515 @@ class Repository:
                 ),
             )
         updated = self.get_project(project_id)
+        assert updated is not None
+        return updated
+
+    def list_disputed_tasks(self, project_id: int) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            tasks = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE project_id = ? AND status = 'disputed'
+                ORDER BY id ASC
+                """,
+                (project_id,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for t in tasks:
+                item = dict(t)
+                payload = json.loads(item.pop("payload_json", "{}") or "{}")
+                if isinstance(payload, dict):
+                    for k, v in payload.items():
+                        if k not in item:
+                            item[k] = v
+                item["payload"] = payload
+                subs = conn.execute(
+                    """
+                    SELECT a.id, a.user_id, u.username, u.full_name,
+                           a.human_label, a.human_label AS label, a.notes
+                    FROM annotations a
+                    JOIN users u ON u.id = a.user_id
+                    WHERE a.task_id = ?
+                    ORDER BY a.id ASC
+                    """,
+                    (t["id"],),
+                ).fetchall()
+                sub_list = [dict(s) for s in subs]
+                item["submissions"] = sub_list
+                item["annotations"] = sub_list
+                out.append(item)
+            return out
+
+    # -------------------- Annotator Self-Signup & Qualification Test --------------------
+    def register_applicant(
+        self,
+        *,
+        full_name: str,
+        username: str,
+        email: str,
+        phone: str,
+        password: str,
+    ) -> dict[str, Any]:
+        clean_username = username.strip().lower()
+        clean_email = email.strip().lower()
+        if not clean_username:
+            raise ValueError("Username cannot be empty")
+        if not full_name.strip():
+            raise ValueError("Full name cannot be empty")
+        if not clean_email or "@" not in clean_email:
+            raise ValueError("A valid email address is required")
+
+        pw_hash = hash_password(password)
+        now_iso = _utc_now_iso()
+
+        with self._conn() as conn:
+            if conn.execute("SELECT 1 FROM users WHERE username = ?", (clean_username,)).fetchone():
+                raise ValueError("Username is already registered")
+            if conn.execute(
+                "SELECT 1 FROM annotator_applications WHERE username = ?", (clean_username,)
+            ).fetchone():
+                raise ValueError("An application with this username already exists")
+
+            cur = conn.execute(
+                """
+                INSERT INTO annotator_applications (
+                    full_name, username, email, phone, target_track, password_hash,
+                    status, test_passed, test_answers_json, created_at
+                )
+                VALUES (?, ?, ?, ?, 'all', ?, 'test_pending', 0, '[]', ?)
+                """,
+                (
+                    full_name.strip(),
+                    clean_username,
+                    clean_email,
+                    phone.strip(),
+                    pw_hash,
+                    now_iso,
+                ),
+            )
+            app_id = int(cur.lastrowid)
+
+        app_row = self.get_application(app_id)
+        assert app_row is not None
+        return app_row
+
+    def list_test_questions(
+        self,
+        *,
+        include_answers: bool = False,
+    ) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM qualification_test_questions WHERE active = 1 ORDER BY id ASC"
+            ).fetchall()
+
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["options"] = json.loads(d.pop("options_json", "[]") or "[]")
+                d["context"] = json.loads(d.pop("context_json", "{}") or "{}")
+                d["requires_justification"] = bool(d.get("requires_justification", 0))
+                d["min_justification_chars"] = int(d.get("min_justification_chars") or 0)
+                d["active"] = bool(d.get("active", 1))
+                if not include_answers:
+                    d.pop("correct_option", None)
+                    d.pop("scoring_rubric_notes", None)
+                out.append(d)
+            return out
+
+    def submit_qualification_test(
+        self,
+        *,
+        application_id: int,
+        answers: list[dict[str, Any]],
+        pass_threshold_pct: float = 75.0,
+    ) -> dict[str, Any]:
+        app_row = self.get_application(application_id)
+        if not app_row:
+            raise ValueError("Application not found")
+
+        questions = self.list_test_questions(include_answers=True)
+        if not questions:
+            raise ValueError("No qualification test questions configured")
+
+        answer_map: dict[int, dict[str, str]] = {}
+        for ans in answers or []:
+            qid = ans.get("question_id")
+            if qid is not None:
+                answer_map[int(qid)] = {
+                    "selected_option": str(ans.get("selected_option") or "").strip(),
+                    "justification": str(ans.get("justification") or "").strip(),
+                }
+
+        correct_count = 0
+        detailed_answers: list[dict[str, Any]] = []
+        for q in questions:
+            qid = int(q["id"])
+            entry = answer_map.get(qid, {"selected_option": "", "justification": ""})
+            picked = entry["selected_option"]
+            justification = entry["justification"]
+            expected = str(q["correct_option"]).strip()
+
+            min_chars = int(q.get("min_justification_chars") or 0)
+            if q.get("requires_justification") and len(justification) < min_chars:
+                raise ValueError(
+                    f"Question #{qid} requires a written justification of at least {min_chars} characters."
+                )
+
+            is_right = picked == expected
+            if is_right:
+                correct_count += 1
+            detailed_answers.append(
+                {
+                    "question_id": qid,
+                    "task_type": q.get("task_type", ""),
+                    "difficulty": q.get("difficulty", "hard"),
+                    "prompt_text": q["prompt_text"],
+                    "selected_option": picked,
+                    "correct_option": expected,
+                    "justification": justification,
+                    "scoring_rubric_notes": q.get("scoring_rubric_notes", ""),
+                    "is_correct": is_right,
+                }
+            )
+
+        score_pct = round((correct_count / len(questions)) * 100.0, 1)
+        passed = score_pct >= float(pass_threshold_pct)
+        now_iso = _utc_now_iso()
+
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE annotator_applications
+                SET status = 'awaiting_review',
+                    test_score_pct = ?,
+                    test_passed = ?,
+                    test_answers_json = ?,
+                    submitted_test_at = ?
+                WHERE id = ?
+                """,
+                (
+                    score_pct,
+                    int(passed),
+                    json.dumps(detailed_answers, ensure_ascii=False),
+                    now_iso,
+                    int(application_id),
+                ),
+            )
+
+        updated = self.get_application(application_id)
+        assert updated is not None
+        return updated
+
+    def get_application_by_username(
+        self, username: str, include_hash: bool = False
+    ) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM annotator_applications WHERE username = ?",
+                (username.strip().lower(),),
+            ).fetchone()
+            return self._serialize_application(row, include_hash=include_hash) if row else None
+
+    def get_application(self, application_id: int) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM annotator_applications WHERE id = ?", (int(application_id),)
+            ).fetchone()
+            return self._serialize_application(row) if row else None
+
+    @staticmethod
+    def _serialize_application(row: Any, include_hash: bool = False) -> dict[str, Any]:
+        data = dict(row)
+        data["options"] = []
+        data["test_answers"] = json.loads(data.pop("test_answers_json", "[]") or "[]")
+        data["test_passed"] = bool(data.get("test_passed", 0))
+        if not include_hash:
+            data.pop("password_hash", None)
+        return data
+
+    def list_test_questions(
+        self,
+        *,
+        include_answers: bool = False,
+        target_track: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_track = (target_track or "all").strip().lower()
+        with self._conn() as conn:
+            if clean_track and clean_track != "all":
+                rows = conn.execute(
+                    """
+                    SELECT * FROM qualification_test_questions
+                    WHERE active = 1 AND (task_type = ? OR task_type = 'classification')
+                    ORDER BY id ASC
+                    """,
+                    (clean_track,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM qualification_test_questions WHERE active = 1 ORDER BY id ASC"
+                ).fetchall()
+
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["options"] = json.loads(d.pop("options_json", "[]") or "[]")
+                d["context"] = json.loads(d.pop("context_json", "{}") or "{}")
+                d["requires_justification"] = bool(d.get("requires_justification", 0))
+                d["min_justification_chars"] = int(d.get("min_justification_chars") or 0)
+                d["active"] = bool(d.get("active", 1))
+                if not include_answers:
+                    d.pop("correct_option", None)
+                    d.pop("scoring_rubric_notes", None)
+                out.append(d)
+            return out
+
+    def submit_qualification_test(
+        self,
+        *,
+        application_id: int,
+        answers: list[dict[str, Any]],
+        pass_threshold_pct: float = 70.0,
+    ) -> dict[str, Any]:
+        questions = self.list_test_questions(include_answers=True)
+        if not questions:
+            raise ValueError("No qualification test questions configured")
+
+        answer_map: dict[int, str] = {}
+        for ans in answers or []:
+            qid = ans.get("question_id")
+            if qid is not None:
+                answer_map[int(qid)] = str(ans.get("selected_option") or "").strip()
+
+        correct_count = 0
+        detailed_answers: list[dict[str, Any]] = []
+        for q in questions:
+            qid = int(q["id"])
+            picked = answer_map.get(qid, "")
+            expected = str(q["correct_option"]).strip()
+            is_right = picked == expected
+            if is_right:
+                correct_count += 1
+            detailed_answers.append(
+                {
+                    "question_id": qid,
+                    "prompt_text": q["prompt_text"],
+                    "selected_option": picked,
+                    "correct_option": expected,
+                    "is_correct": is_right,
+                }
+            )
+
+        score_pct = round((correct_count / len(questions)) * 100.0, 1)
+        passed = score_pct >= float(pass_threshold_pct)
+        now_iso = _utc_now_iso()
+
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE annotator_applications
+                SET status = 'awaiting_review',
+                    test_score_pct = ?,
+                    test_passed = ?,
+                    test_answers_json = ?,
+                    submitted_test_at = ?
+                WHERE id = ?
+                """,
+                (
+                    score_pct,
+                    int(passed),
+                    json.dumps(detailed_answers, ensure_ascii=False),
+                    now_iso,
+                    int(application_id),
+                ),
+            )
+
+        updated = self.get_application(application_id)
+        assert updated is not None
+        return updated
+
+    def list_applications(self, status: str | None = None) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM annotator_applications WHERE status = ? ORDER BY id DESC",
+                    (status.strip(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM annotator_applications ORDER BY id DESC"
+                ).fetchall()
+            return [self._serialize_application(r) for r in rows]
+
+    def approve_application(self, application_id: int, reviewed_by: str) -> dict[str, Any]:
+        app_data = self.get_application_by_username(
+            (self.get_application(application_id) or {}).get("username", ""),
+            include_hash=True,
+        )
+        if not app_data:
+            raise ValueError("Application not found")
+
+        now_iso = _utc_now_iso()
+        with self._conn() as conn:
+            existing_user = conn.execute(
+                "SELECT id FROM users WHERE username = ?", (app_data["username"],)
+            ).fetchone()
+
+            if existing_user:
+                user_id = int(existing_user["id"])
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET full_name = ?, email = ?, phone = ?, role = 'annotator',
+                        active = 1, guidelines_accepted = 0, nda_signed = 0,
+                        kyc_verified = 0, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        app_data["full_name"],
+                        app_data["email"],
+                        app_data["phone"],
+                        now_iso,
+                        user_id,
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO users (
+                        username, full_name, email, role, password_hash,
+                        must_change_password, permissions_json, phone,
+                        upi_id, bank_account_last4, ifsc_code,
+                        guidelines_accepted, nda_signed, kyc_verified,
+                        kyc_pan_or_id, kyc_address, active, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, 'annotator', ?, 0, '{}', ?, '', '', '', 0, 0, 0, '', '', 1, ?, ?)
+                    """,
+                    (
+                        app_data["username"],
+                        app_data["full_name"],
+                        app_data["email"],
+                        app_data["password_hash"],
+                        app_data["phone"],
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                user_id = int(cur.lastrowid)
+
+            conn.execute(
+                """
+                UPDATE annotator_applications
+                SET status = 'approved', reviewed_by = ?, reviewed_at = ?
+                WHERE id = ?
+                """,
+                (reviewed_by, now_iso, int(application_id)),
+            )
+
+        user = self.get_user_by_id(user_id)
+        assert user is not None
+        return {"application_id": int(application_id), "user": user}
+
+    def reject_application(self, application_id: int, reviewed_by: str) -> dict[str, Any]:
+        app_data = self.get_application(application_id)
+        if not app_data:
+            raise ValueError("Application not found")
+        now_iso = _utc_now_iso()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE annotator_applications
+                SET status = 'rejected', reviewed_by = ?, reviewed_at = ?
+                WHERE id = ?
+                """,
+                (reviewed_by, now_iso, int(application_id)),
+            )
+        return {"application_id": int(application_id), "status": "rejected"}
+
+    def complete_worker_onboarding(
+        self,
+        user_id: int,
+        *,
+        guidelines_accepted: bool,
+        nda_signed: bool,
+        nda_version: str = "v1.0-2026",
+        nda_signature_name: str = "",
+        nda_ip_address: str = "",
+        nda_user_agent: str = "",
+        full_name: str,
+        phone: str,
+        upi_id: str,
+        bank_account_number: str = "",
+        ifsc_code: str = "",
+        bank_branch: str = "",
+        kyc_pan_or_id: str = "",
+        kyc_address: str = "",
+    ) -> dict[str, Any]:
+        if not guidelines_accepted:
+            raise ValueError("Annotator guidelines must be accepted")
+        if not nda_signed:
+            raise ValueError("Non-Disclosure Agreement (NDA) must be accepted")
+
+        clean_sig = (nda_signature_name or "").strip()
+        if not clean_sig:
+            raise ValueError("Typed legal signature is required to execute the NDA")
+
+        clean_acct = "".join(ch for ch in (bank_account_number or "").strip() if ch.isalnum())
+        clean_ifsc = (ifsc_code or "").strip().upper()
+        clean_branch = (bank_branch or "").strip()
+
+        if not full_name.strip() or not upi_id.strip() or not kyc_pan_or_id.strip():
+            raise ValueError("Full name, UPI ID, and KYC/PAN reference are required")
+        if not clean_acct or not clean_ifsc or not clean_branch:
+            raise ValueError("Full bank account number, IFSC code, and branch name are required")
+
+        now_iso = _utc_now_iso()
+        last4 = clean_acct[-4:]
+        clean_version = (nda_version or "v1.0-2026").strip()
+
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE users
+                SET full_name = ?,
+                    phone = ?,
+                    upi_id = ?,
+                    bank_account_number = ?,
+                    bank_account_last4 = ?,
+                    ifsc_code = ?,
+                    bank_branch = ?,
+                    kyc_pan_or_id = ?,
+                    kyc_address = ?,
+                    guidelines_accepted = 1,
+                    nda_signed = 1,
+                    nda_version = ?,
+                    nda_accepted_at = ?,
+                    nda_signature_name = ?,
+                    nda_ip_address = ?,
+                    nda_user_agent = ?,
+                    kyc_verified = 1,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    full_name.strip(),
+                    phone.strip(),
+                    upi_id.strip(),
+                    clean_acct,
+                    last4,
+                    clean_ifsc,
+                    clean_branch,
+                    kyc_pan_or_id.strip().upper(),
+                    kyc_address.strip(),
+                    clean_version,
+                    now_iso,
+                    clean_sig,
+                    (nda_ip_address or "").strip()[:120],
+                    (nda_user_agent or "").strip()[:300],
+                    now_iso,
+                    int(user_id),
+                ),
+            )
+        updated = self.get_user_by_id(user_id)
         assert updated is not None
         return updated

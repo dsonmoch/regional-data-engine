@@ -7,9 +7,11 @@ import HeaderBar from './components/HeaderBar';
 import HeroMetrics from './components/HeroMetrics';
 import OverviewTab from './components/OverviewTab';
 import ProjectsArgillaTab from './components/ProjectsArgillaTab';
+import AdjudicationTab from './components/AdjudicationTab';
 import AnnotatorsTab from './components/AnnotatorsTab';
 import PayoutsTab from './components/PayoutsTab';
 import OperationsTab from './components/OperationsTab';
+import SignupsManagementTab from './components/SignupsManagementTab';
 
 const NOTIFICATION_TIMEOUT_MS = 5000;
 
@@ -22,7 +24,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState(() => getApiConfig().user);
   const [activeTab, setActiveTab] = useState('overview');
   const [projectId, setProjectId] = useState(1);
-  const [newProjectTrigger, setNewProjectTrigger] = useState(0);
+  const [adjudicationProjectFilter, setAdjudicationProjectFilter] = useState('all');
   const [statusBanner, setStatusBanner] = useState(null);
   const [loading, setLoading] = useState(false);
   const [serverStatus, setServerStatus] = useState(null);
@@ -41,7 +43,16 @@ export default function App() {
   const [auditLogs, setAuditLogs] = useState([]);
   const [panelUsers, setPanelUsers] = useState([]);
 
+  const [allStats, setAllStats] = useState([]);
+  const [allAdjudicationCount, setAllAdjudicationCount] = useState(0);
+
   const bannerTimerRef = useRef(null);
+  const projectsRef = useRef([]);
+
+  useEffect(() => {
+    projectsRef.current = projects;
+  }, [projects]);
+
   const isOwner = currentUser?.role === 'owner';
   const isAnnotator = currentUser?.role === 'annotator';
 
@@ -90,9 +101,38 @@ export default function App() {
     setStatusBanner(null);
   }, [clearBannerTimer]);
 
-  const handleStartNewProject = useCallback(() => {
-    setActiveTab('projects');
-    setNewProjectTrigger((prev) => prev + 1);
+  const handleOpenAdjudicationPage = useCallback((targetPid = 'all') => {
+    setAdjudicationProjectFilter(targetPid && targetPid !== 'all' ? String(targetPid) : 'all');
+    setActiveTab('adjudication');
+  }, []);
+
+  const loadWholePortfolioMetrics = useCallback(async (projectList) => {
+    const list = Array.isArray(projectList) ? projectList : [];
+    if (!list.length) {
+      setAllStats([]);
+      setAllAdjudicationCount(0);
+      return;
+    }
+
+    const perProject = await Promise.all(
+      list.map(async (proj) => {
+        const [sRes, aRes] = await Promise.all([
+          apiRequest('/stats', { params: { project_id: Number(proj.id) } }).catch(() => ({
+            annotators: [],
+          })),
+          apiRequest('/qa/adjudication', { params: { project_id: Number(proj.id) } }).catch(() => ({
+            tasks: [],
+          })),
+        ]);
+        return {
+          annotators: Array.isArray(sRes?.annotators) ? sRes.annotators : [],
+          adjCount: Array.isArray(aRes?.tasks) ? aRes.tasks.length : 0,
+        };
+      })
+    );
+
+    setAllStats(perProject.flatMap((item) => item.annotators));
+    setAllAdjudicationCount(perProject.reduce((sum, item) => sum + item.adjCount, 0));
   }, []);
 
   const loadOverviewAndQa = useCallback(async () => {
@@ -103,16 +143,18 @@ export default function App() {
     ]);
     const loadedProjects = projRes.projects || [];
     setProjects(loadedProjects);
-    if (
-      loadedProjects.length > 0 &&
-      !loadedProjects.some((p) => Number(p.id) === Number(projectId))
-    ) {
-      setProjectId(Number(loadedProjects[0].id));
+    if (loadedProjects.length > 0) {
+      setProjectId((prev) =>
+        loadedProjects.some((p) => Number(p.id) === Number(prev))
+          ? prev
+          : Number(loadedProjects[0].id)
+      );
     }
     setStats(statsRes.annotators || []);
     setAdjudicationTasks(adjRes.tasks || []);
     setKappaInfo(null);
-  }, [projectId]);
+    await loadWholePortfolioMetrics(loadedProjects);
+  }, [projectId, loadWholePortfolioMetrics]);
 
   const loadProjectsAndArgilla = useCallback(async () => {
     const [projRes, annRes] = await Promise.all([
@@ -121,11 +163,12 @@ export default function App() {
     ]);
     const loadedProjects = projRes.projects || [];
     setProjects(loadedProjects);
-    if (
-      loadedProjects.length > 0 &&
-      !loadedProjects.some((p) => Number(p.id) === Number(projectId))
-    ) {
-      setProjectId(Number(loadedProjects[0].id));
+    if (loadedProjects.length > 0) {
+      setProjectId((prev) =>
+        loadedProjects.some((p) => Number(p.id) === Number(prev))
+          ? prev
+          : Number(loadedProjects[0].id)
+      );
     }
     setWorkspacesData({
       workspaces: ['assam_intent_p3', 'default'],
@@ -137,7 +180,8 @@ export default function App() {
         workspaces: [],
       })),
     });
-  }, [projectId]);
+    await loadWholePortfolioMetrics(loadedProjects);
+  }, [loadWholePortfolioMetrics]);
 
   const loadAnnotators = useCallback(async () => {
     const res = await apiRequest('/annotators');
@@ -145,7 +189,9 @@ export default function App() {
   }, []);
 
   const loadPayouts = useCallback(async () => {
-    const [unpaidRes, batchRes] = await Promise.all([
+    const currentProjects = projectsRef.current;
+    const [projRes, unpaidRes, batchRes] = await Promise.all([
+      apiRequest('/projects').catch(() => ({ projects: currentProjects })),
       apiRequest('/payouts/unpaid', { params: { project_id: projectId } }).catch(() => ({
         unpaid_payouts: [],
       })),
@@ -153,9 +199,11 @@ export default function App() {
         batches: [],
       })),
     ]);
+    const latestProjects = projRes.projects || currentProjects;
     setUnpaidPayouts(unpaidRes.unpaid_payouts || []);
     setPayoutBatches(batchRes.batches || []);
-  }, [projectId]);
+    await loadWholePortfolioMetrics(latestProjects);
+  }, [projectId, loadWholePortfolioMetrics]);
 
   const loadOps = useCallback(async () => {
     const res = await apiRequest('/ops/audit', { params: { limit: 35 } });
@@ -276,17 +324,24 @@ export default function App() {
     }
   };
 
+  // Whole-portfolio totals across all projects and annotators
   const totalSubmitted = useMemo(
-    () => stats.reduce((sum, r) => sum + Number(r.total_submitted || 0), 0),
-    [stats]
+    () => allStats.reduce((sum, r) => sum + Number(r.total_submitted || 0), 0),
+    [allStats]
   );
   const totalUnpaid = useMemo(
-    () => stats.reduce((sum, r) => sum + Number(r.unpaid_payout_inr || 0), 0),
-    [stats]
+    () =>
+      Number(
+        allStats.reduce((sum, r) => sum + Number(r.unpaid_payout_inr || 0), 0).toFixed(2)
+      ),
+    [allStats]
   );
   const totalPaid = useMemo(
-    () => stats.reduce((sum, r) => sum + Number(r.paid_payout_inr || 0), 0),
-    [stats]
+    () =>
+      Number(
+        allStats.reduce((sum, r) => sum + Number(r.paid_payout_inr || 0), 0).toFixed(2)
+      ),
+    [allStats]
   );
   const compliantAnnotatorsCount = useMemo(
     () => annotators.filter((a) => a.active && a.nda_signed && a.kyc_verified).length,
@@ -350,6 +405,7 @@ export default function App() {
         onLogout={handleLogout}
         activeTab={activeTab}
         setActiveTab={setActiveTab}
+        adjudicationCount={allAdjudicationCount}
         serverStatus={serverStatus}
         onRefresh={refreshAllData}
         loading={loading}
@@ -367,7 +423,7 @@ export default function App() {
           totalUnpaid={totalUnpaid}
           totalSubmitted={totalSubmitted}
           projectsCount={projects.length}
-          disputesCount={adjudicationTasks.length}
+          disputesCount={allAdjudicationCount}
         />
 
         {activeTab === 'overview' && (
@@ -375,6 +431,8 @@ export default function App() {
             currentUser={currentUser}
             canAdjudicateQa={canAdjudicateQa}
             projectId={projectId}
+            setProjectId={setProjectId}
+            projects={projects}
             serverStatus={serverStatus}
             stats={stats}
             adjudicationTasks={adjudicationTasks}
@@ -396,11 +454,27 @@ export default function App() {
         {activeTab === 'projects' && (
           <ProjectsArgillaTab
             canManageProjects={canManageProjects}
-            projectId={projectId}
-            setProjectId={setProjectId}
             projects={projects}
             workspacesData={workspacesData}
             onRefreshProjects={loadProjectsAndArgilla}
+            onRefreshOverview={loadOverviewAndQa}
+            onOpenAdjudicationPage={handleOpenAdjudicationPage}
+            notify={notify}
+          />
+        )}
+        {activeTab === 'signups' && (
+          <SignupsManagementTab
+            canManageAnnotators={canManageAnnotators}
+            onRefreshAnnotators={loadAnnotators}
+            notify={notify}
+          />
+        )}
+
+        {activeTab === 'adjudication' && (
+          <AdjudicationTab
+            canAdjudicateQa={canAdjudicateQa}
+            projects={projects}
+            initialProjectId={adjudicationProjectFilter}
             onRefreshOverview={loadOverviewAndQa}
             notify={notify}
           />
@@ -418,9 +492,7 @@ export default function App() {
         {activeTab === 'payouts' && (
           <PayoutsTab
             canSettle={canSettlePayouts}
-            projectId={projectId}
-            unpaidPayouts={unpaidPayouts}
-            payoutBatches={payoutBatches}
+            projects={projects}
             onRefreshPayouts={loadPayouts}
             notify={notify}
           />
@@ -444,3 +516,4 @@ export default function App() {
     </div>
   );
 }
+
